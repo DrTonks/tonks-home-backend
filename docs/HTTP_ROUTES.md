@@ -4,6 +4,8 @@
 
 | 方法 | URL | 当前实现 |
 |---|---|---|
+| GET | `/diary` | `sleepy_app/personal/diary.py` · 已写日期、最近一页和站点今日日期（UTC+8） |
+| GET / POST | `/diary/<YYYY-MM-DD>` | 公开读取；管理员用 `X-Admin-Secret`、`content`、`revision` 保存。新建当天用版本 0，修改旧页使用读取时的版本；版本冲突返回 409。 |
 | GET | `/blog/friend-feeds` | `sleepy_app/blog/friend_feeds.py` · 每日好友 RSS/Atom 缓存 |
 | GET / POST | `/pet/recommendations` | `sleepy_app/personal/recommendations.py` · `pet_recommendations` |
 | DELETE | `/pet/recommendations/<int:recommendation_id>` | `sleepy_app/personal/recommendations.py` · `delete_pet_recommendation` |
