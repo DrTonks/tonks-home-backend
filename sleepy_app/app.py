@@ -81,4 +81,6 @@ def create_app(paths=None):
     register_polls(app, runtime, paths)
     from sleepy_app.blog.friend_feeds import register_friend_feeds
     register_friend_feeds(app, paths)
+    from sleepy_app.personal.diary import register_diary
+    register_diary(app, runtime)
     return app
