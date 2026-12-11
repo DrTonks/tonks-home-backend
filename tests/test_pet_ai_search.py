@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 import io
 import json
@@ -195,7 +196,7 @@ class StoreTests(unittest.TestCase):
         for i,key in enumerate(['b','c']):
             c=self.store.claim(key,self.now+5+i,10,30)
             self.store.finish(key,c,self.now+5+i,results=[],ttl=100)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM search_cache').fetchone()[0],2)
             self.assertIsNone(db.execute("SELECT 1 FROM search_cache WHERE key='a'").fetchone())
 
@@ -223,7 +224,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(client.search.call_count,1)
         self.assertNotIn('私密输入',str(logs.output))
         self.assertNotIn('secret-key',str(logs.output))
-        with sqlite3.connect(self.config.search_db_path) as db:
+        with closing(sqlite3.connect(self.config.search_db_path)) as db:
             self.assertNotIn('私密输入',str(db.execute('SELECT * FROM search_cache').fetchall()))
 
     def test_failed_calls_retain_budget_and_negative_cache_is_free(self):

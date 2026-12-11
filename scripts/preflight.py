@@ -25,10 +25,10 @@ def main(code_root=ROOT):
                             if response.status==200:break
                     except OSError:time.sleep(.1)
                 else:raise RuntimeError('Startup timeout')
-                for route in ['/online_count','/blog/views?slugs=preflight','/blog/community/comments/about','/music/list']:
+                for route in ['/online_count','/blog/views?slugs=preflight','/blog/community/comments/about','/music/list','/diary']:
                     with urllib.request.urlopen(f'http://127.0.0.1:{port}'+route,timeout=5) as response:
                         assert response.status==200,route
-                print('PASS: real Waitress entry, non-project cwd, isolated data, five HTTP routes')
+                print('PASS: real Waitress entry, non-project cwd, isolated data, six HTTP routes')
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)
