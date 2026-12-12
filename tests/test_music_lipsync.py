@@ -45,6 +45,15 @@ class MusicLipSyncTests(unittest.TestCase):
         self.cache.wake.clear()
         return result["file"]["filename"]
 
+    def test_decoder_uses_bounded_arenas_without_modifying_server_environment(self):
+        with patch.dict(os.environ, MALLOC_ARENA_MAX="4"), patch.object(subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.communicate.return_value = (bytes([1, 2]), b"")
+            proc.returncode = 0
+            self.assertEqual(lipsync.generate(Path("sample.mp3")), bytes([1, 2]))
+            self.assertEqual(popen.call_args.kwargs["env"]["MALLOC_ARENA_MAX"], "1")
+            self.assertEqual(os.environ["MALLOC_ARENA_MAX"], "4")
+
     def listing(self):
         return self.client.get("/music/list").get_json()["music"][0]
 

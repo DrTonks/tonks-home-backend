@@ -35,7 +35,10 @@ def fingerprint(path):
 
 def generate(path):
     """Keep decoding and numpy out of the web process and cap child runtime."""
-    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    # FFmpeg creates scheduler threads even with a single decoder thread. Limit
+    # glibc's per-thread arenas before exec so they fit under the worker's AS cap.
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               OMP_NUM_THREADS="1", MALLOC_ARENA_MAX="1")
     with subprocess.Popen(
         [sys.executable, "-m", "sleepy_app.media.mouth_track", str(path)],
         cwd=PROJECT_ROOT, env=env, start_new_session=os.name == "posix",
