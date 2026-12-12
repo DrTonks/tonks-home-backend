@@ -80,13 +80,16 @@ class RecommendationService:
             )
         except Exception:
             return self.runtime.common_security.reterr(code='server error', message='failed to read recommendations')
-        return u.format_dict({
+        response = u.format_dict({
             'success': True,
             'recommendations': recommendations,
             'count': len(recommendations),
             'filters': {'category': category, 'date': created_date},
             'scope': 'admin' if is_admin else 'public',
         })
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.vary.add('X-Admin-Secret')
+        return response
 
 
     def delete_pet_recommendation(self, recommendation_id):

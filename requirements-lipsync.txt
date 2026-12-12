@@ -1,0 +1,3 @@
+# Optional isolated decoder used only by the music lip-sync worker.
+imageio-ffmpeg==0.6.0
+numpy==2.2.6

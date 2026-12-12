@@ -13,6 +13,10 @@ class ReleasePackageTests(unittest.TestCase):
                 names=set(archive.namelist())
                 for name in ['sleepy_app/notifications/worker.py','sleepy_app/notifications/delivery.py','sleepy_app/notifications/templates.py','scripts/preflight.py','server.py','sleepy_app/app.py','clients/report_app.py','pet_ai/questions.json','comment_moderation_prompt.md','release-manifest.json']:self.assertIn(name,names)
                 self.assertIn('sleepy_app/personal/diary.py', names)
+                for name in ('requirements-lipsync.txt', 'sleepy_app/media/lipsync.py',
+                             'sleepy_app/media/mouth_track.py'):
+                    self.assertIn(name, names)
+                    self.assertEqual(archive.read(name), (ROOT / name).read_bytes())
                 for name in names:
                     self.assertFalse(name.endswith(('.sqlite3','.log','.pyc')))
                     self.assertNotIn(name,{'.env','data.json','local.env.bat','article-comments-manifest.json'})

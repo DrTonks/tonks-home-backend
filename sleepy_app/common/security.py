@@ -25,7 +25,9 @@ class SecurityService:
                 'Content-Type, X-Client-ID, X-Visit-ID, X-Site-Source, '
                 'Authorization, X-Admin-Secret, X-Community-Identity'
             )
-            response.headers['Vary'] = 'Origin'
+            response.vary.add('Origin')
+        if request.headers.get('X-Admin-Secret') or request.args.get('secret'):
+            response.headers['Cache-Control'] = 'private, no-store'
         return response
 
 

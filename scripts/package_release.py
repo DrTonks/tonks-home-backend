@@ -2,7 +2,7 @@
 import argparse, hashlib, json, zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-ROOT_FILES=['scripts/preflight.py','server.py','report_app.py','upload_agent_stats.py','manage_article_views.py','requirements.txt','example.jsonc','comment_moderation_prompt.md','.env.example']
+ROOT_FILES=['scripts/preflight.py','server.py','report_app.py','upload_agent_stats.py','manage_article_views.py','requirements.txt','requirements-lipsync.txt','example.jsonc','comment_moderation_prompt.md','.env.example']
 
 def release_files(root=ROOT):
     files=[root/name for name in ROOT_FILES]

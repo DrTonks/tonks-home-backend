@@ -177,6 +177,7 @@ class AllApiRoutesTest(unittest.TestCase):
         expected = {
             ("GET", "/blog/community/polls/<ident>"),
             ("POST", "/blog/community/polls/<ident>"),
+            ("POST", "/blog/community/articles/comment-counts"),
             ("GET", "/blog/community/articles/<article_id>/comments"),
             ("POST", "/blog/community/articles/<article_id>/comments"),
             ("PATCH", "/blog/community/articles/<article_id>/comments/<int:ident>"),
@@ -224,6 +225,7 @@ class AllApiRoutesTest(unittest.TestCase):
             ("GET", "/music/list"),
             ("GET", "/music/<path:filename>"),
             ("GET", "/music/lyrics/<path:filename>"),
+            ("GET", "/music/lipsync/<path:filename>"),
             ("GET", "/music/cover/<path:filename>"),
             ("POST", "/music/upload"),
             ("POST", "/music/cover/upload"),
@@ -716,7 +718,13 @@ class AllApiRoutesTest(unittest.TestCase):
         self.assertEqual(named["user_name"], "Tonks")
         self.assertEqual(named["city"], "福州")
 
-        public_list = self.json(self.client.get("/pet/recommendations"))
+        public_response = self.client.get("/pet/recommendations")
+        self.assertEqual(public_response.headers["Cache-Control"], "private, no-store")
+        self.assertIn("X-Admin-Secret", public_response.vary)
+        public_list = self.json(public_response)
+        admin_response = self.client.get("/pet/recommendations", headers={"X-Admin-Secret": TEST_CONFIG["admin_secret"]})
+        self.assertEqual(admin_response.headers["Cache-Control"], "private, no-store")
+        self.assertEqual(self.json(admin_response)["scope"], "admin")
         self.assertTrue(public_list["success"])
         self.assertEqual(public_list["scope"], "public")
         self.assertEqual(public_list["count"], 3)

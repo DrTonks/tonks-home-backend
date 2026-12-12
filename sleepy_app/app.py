@@ -46,6 +46,7 @@ def create_app(paths=None):
     app.add_url_rule('/music/list', endpoint='music_list', view_func=runtime.media_service.music_list, **{})
     app.add_url_rule('/music/<path:filename>', endpoint='music_stream', view_func=runtime.media_service.music_stream, **{})
     app.add_url_rule('/music/lyrics/<path:filename>', endpoint='music_lyrics', view_func=runtime.media_service.music_lyrics, **{})
+    app.add_url_rule('/music/lipsync/<path:filename>', endpoint='music_lipsync', view_func=runtime.media_service.music_lipsync, **{})
     app.add_url_rule('/music/cover/<path:filename>', endpoint='music_cover', view_func=runtime.media_service.music_cover, **{})
     app.add_url_rule('/music/cover/upload', endpoint='music_cover_upload', view_func=runtime.media_service.music_cover_upload, **{'methods': ['POST']})
     app.add_url_rule('/music/upload', endpoint='music_upload', view_func=runtime.media_service.music_upload, **{'methods': ['POST']})

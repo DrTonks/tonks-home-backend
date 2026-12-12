@@ -55,6 +55,20 @@ class ShipRemoteTests(unittest.TestCase):
             finally:
                 ship.ROOT = original_root
 
+    def test_cloud_requires_audio_analysis_in_staged_preflight(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ship.subprocess, "run") as run:
+            stage = Path(directory) / "stage"
+            run.return_value.returncode = 0
+            ship.preflight(Path(directory), {"requirements-lipsync.txt": b"decoder"})
+            self.assertIn("--require-lipsync", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["cwd"], stage)
+            self.assertEqual((stage / "requirements-lipsync.txt").read_bytes(), b"decoder")
+            run.return_value.returncode = 1
+            run.return_value.stderr = "decoder missing"
+            run.return_value.stdout = ""
+            with self.assertRaisesRegex(ValueError, "decoder missing"):
+                ship.preflight(Path(directory), {})
+
     def test_env_file_requires_assignments_and_never_prints_values(self):
         with tempfile.TemporaryDirectory() as directory:
             candidate = Path(directory) / 'env.candidate'

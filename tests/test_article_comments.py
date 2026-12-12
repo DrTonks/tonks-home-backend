@@ -58,6 +58,45 @@ class ArticleCommentsTests(unittest.TestCase):
         with self.assertRaises(CommunityValidationError):
             self.store.get_public_totals_by_slug(['nested/post'])
 
+    def test_article_count_batch_is_public_bounded_and_zero_aware(self):
+        articles = [self.article, {'id': 'a_empty'}, {'id': 'hidden', 'draft': True},
+                    {'id': 'secret', 'encrypted': True}]
+        self.manifest.write_text(json.dumps({'schema': 1, 'articles': articles}), encoding='utf8')
+        root = self.create()
+        self.create(parent_id=root)
+        self.store.manage('a_one', self.create(), 'pending')
+        app = Flask(__name__)
+        register_article_comments(app, {'community_store': self.community})
+        app.extensions['article_comments'].manifest_path = self.manifest
+        client = app.test_client()
+        url = '/blog/community/articles/comment-counts'
+        res = client.post(url, json={'articleIds': ['a_one', 'missing', 'a_one', 'a_empty', 'hidden', 'secret']})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {'success': True, 'counts': {'a_one': 2, 'a_empty': 0}})
+        self.assertEqual(self.store.listing('a_one')['count'], res.get_json()['counts']['a_one'])
+        for bad in ([], {}, {'articleIds': []}, {'articleIds': 'a_one'}, {'articleIds': [[]]},
+                    {'articleIds': ['a'] * 33}, {'articleIds': [None]}, {'articleIds': ['a' * 129]}):
+            self.assertEqual(client.post(url, json=bad).status_code, 400)
+        self.assertEqual(client.post(url, data='{' * 2000, content_type='application/json').status_code, 400)
+        self.assertEqual(client.post(url, data='a' * 8193, content_type='application/json').status_code, 413)
+        self.manifest.write_text('[]', encoding='utf8')
+        self.assertEqual(client.post(url, json={'articleIds': ['a_one']}).status_code, 503)
+        self.manifest.unlink()
+        self.assertEqual(client.post(url, json={'articleIds': ['a_one']}).status_code, 503)
+
+    def test_batch_reply_metadata_preserves_nested_targets_and_visibility(self):
+        root = self.create(nickname='root')
+        reply = self.create(nickname='first', parent_id=root)
+        self.create(nickname='second', parent_id=reply)
+        self.store.manage('a_one', self.create(parent_id=root), 'pending')
+        other = self.create()
+        for admin, count in ((False, 2), (True, 3)):
+            listing = self.store.listing('a_one', admin=admin)
+            self.assertEqual([(item['id'], item['reply_count']) for item in listing['comments']],
+                             [(other, 0), (root, count)])
+        children = self.store.listing('a_one', root=root)['comments']
+        self.assertEqual([item['reply_to_name'] for item in children], ['root', 'first'])
+
     def test_trusted_quote_and_room_isolation(self):
         self.create(quote='伪造原文')
         result=self.store.listing('a_one')

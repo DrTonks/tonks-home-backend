@@ -172,7 +172,7 @@ def preflight(directory, payload):
     env['NO_PROXY'] = '127.0.0.1,localhost'
     env['no_proxy'] = '127.0.0.1,localhost'
     result = subprocess.run([str(ROOT / 'venv/bin/python'), str(stage / 'scripts/preflight.py'),
-                             '--code-root', str(stage)], cwd=stage, env=env,
+                             '--code-root', str(stage), '--require-lipsync'], cwd=stage, env=env,
                             capture_output=True, text=True, timeout=70)
     require(result.returncode == 0, f'cloud preflight failed: {result.stderr[-1200:]} {result.stdout[-700:]}')
 

@@ -14,6 +14,12 @@ DeepSeek Search 的 `pet_search.sqlite3` 保存缓存、日配额及并发租约
 
 本版本已于 2026-09-20 部署，结果见 REFACTOR_VALIDATION.md。当前服务器固定为 `/var/sleepy`，网站和通知 worker 由 PM2 管理。日常发布可在仓库根目录执行 `pnpm ship`。
 
+## 音乐口型预检
+
+首次启用或升级口型分析器前，在服务器的 `venv` 安装 [音乐口型运维说明](music-lipsync.md) 中的独立依赖。清单 `requirements-lipsync.txt` 由 Git 和发布包管理。不要手工覆盖线上清单，安装时可使用临时副本。日常上传、程序重启和同名音频替换会自动触发增量生成，保留音乐目录下的 `.lipsync/` 缓存即可。
+
+本地常规检查允许缺少音频依赖，安装后可用 `python scripts/preflight.py --require-lipsync` 完整复验。云端预演和正式部署均强制核对暂存清单与已安装版本，并用 1 秒合成 WAV 实测离线生成器。解码失败、输出长度或振幅异常会在更新生产代码之前中止，期间不会访问线上音乐。
+
 ## 一键发布
 
 1. 本地先准备 Python 3.10+ 虚拟环境并安装 `requirements.txt`，运行 `pnpm install`。`pnpm ship:check` 检查单元测试和独立数据的 Waitress 预检。正式发布和云端预演要求运行代码、测试及部署脚本已提交；README、部署文档、`example.jsonc`、`.env.example` 的未提交修改不会单独拦截发布。命令还会抓取 `origin/main`，本地 HEAD 必须包含它的最新提交，防止云端出现 Git 无法复原的代码版本。
@@ -32,7 +38,7 @@ SSH 被中断或远端进程被强制终止时，不能假设自动回退已完�
 1. 执行 `python -m unittest discover -s tests` 和 `python scripts/preflight.py`。预检启动真实 Waitress，只使用临时目录和本机端口。
 2. 执行 `python scripts/package_release.py --output .releases/sleepy-version.zip`。输出路径不能已存在；ZIP 内有 SHA-256 清单。
 3. 发布包包含 Python 包、客户端入口、模板、依赖清单及预检脚本，不含 `.env`、数据库、`data.json`、媒体与 `local.env.bat`。不能再仅上传 `server.py`，必须包含新包目录。
-4. 保留当前依赖版本和解释器（云端现有 `/var/sleepy/venv/bin/python`），在独立代码目录解压并校验清单。执行包内 `scripts/preflight.py`，不要将预检接到真实数据。
+4. 保留当前依赖版本和解释器（云端现有 `/var/sleepy/venv/bin/python`），在独立代码目录解压并校验清单。执行包内 `python scripts/preflight.py --require-lipsync`，不要将预检接到真实数据。
 
 ## 路径与切换
 

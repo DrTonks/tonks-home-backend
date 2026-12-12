@@ -1,13 +1,15 @@
 """media/service business operations and HTTP handlers. State is application-scoped."""
 import os
 import sleepy_app.common.responses as u
-from flask import redirect, request, send_from_directory
+from flask import Response, redirect, request, send_from_directory
+from sleepy_app.media.lipsync import LipSync
 from werkzeug.utils import secure_filename
 import uuid
 
 class MediaService:
     def __init__(self, runtime):
         self.runtime = runtime
+        self.lipsync = LipSync(runtime.MUSIC_DIR, runtime.d.filename)
 
     def serve_image(self, filename):
         """提供博客项目/时光机图片"""
@@ -29,10 +31,13 @@ class MediaService:
         self.runtime.d.load()
         music_files = self.runtime.d.data.get('music_files', [])
         result = []
+        versions = self.lipsync.versions()
         for m in music_files:
             item = dict(m)
             fname = os.path.basename(m.get('filename', ''))
             item['hasLyrics'] = bool(fname) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, fname + '.lrc'))
+            item['hasLipSync'] = fname in versions
+            item['lipSyncVersion'] = versions.get(fname)
             cover_name = os.path.basename(m.get('cover', ''))
             item['hasCover'] = bool(cover_name) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, cover_name))
             item['coverUrl'] = f'/music/cover/{fname}' if item['hasCover'] else None
@@ -62,6 +67,22 @@ class MediaService:
         mimetype = mimetype_map.get(ext, 'application/octet-stream')
 
         return send_from_directory(self.runtime.MUSIC_DIR, safe_name, mimetype=mimetype, conditional=True)
+
+
+    def music_lipsync(self, filename):
+        """Serve one frame per byte at 24 Hz. Public reads cannot start analysis."""
+        row = self.lipsync.read(filename)
+        version = request.args.get('v')
+        if row is None or (version is not None and version != row[0]):
+            return Response(status=404, headers={'Cache-Control': 'no-store'})
+        response = Response(row[1], mimetype='application/octet-stream')
+        if version:
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            response.set_etag(version)
+            response.make_conditional(request)
+        else:
+            response.headers['Cache-Control'] = 'no-store'
+        return response
 
 
     def music_lyrics(self, filename):
@@ -171,10 +192,9 @@ class MediaService:
         if ext not in self.runtime.ALLOWED_MUSIC_EXTENSIONS:
             return self.runtime.common_security.reterr(code='bad request', message=f'unsupported file type: {ext}. Allowed: {", ".join(self.runtime.ALLOWED_MUSIC_EXTENSIONS)}')
 
-        # 安全文件名
-        original_name = secure_filename(file.filename)
-        # 如重名，添加 uuid 前缀
-        base, ext = os.path.splitext(original_name)
+        # 只净化主文件名，防止全中文文件名在净化时丢失扩展名。
+        stem = os.path.splitext(os.path.basename(file.filename))[0]
+        base = secure_filename(stem) or 'music'
         save_name = f"{base}_{uuid.uuid4().hex[:8]}{ext}"
 
         try:
@@ -184,7 +204,7 @@ class MediaService:
             return self.runtime.common_security.reterr(code='server error', message=f'failed to save file: {e}')
 
         # 从表单获取元数据
-        title = request.form.get('title', '').strip() or base
+        title = request.form.get('title', '').strip() or stem
         artist = request.form.get('artist', '').strip() or 'Unknown'
 
         cover_name = None
@@ -230,6 +250,7 @@ class MediaService:
             except Exception as e:
                 u.error(f'Lyrics save failed: {e}')
 
+        self.lipsync.wake.set()
         u.info(f'Music uploaded: {save_name} title="{title}" artist="{artist}" lyrics={has_lyrics}')
         return u.format_dict({
             'success': True,
@@ -239,6 +260,8 @@ class MediaService:
                 'title': title,
                 'artist': artist,
                 'hasLyrics': has_lyrics,
+                'hasLipSync': False,
+                'lipSyncVersion': None,
                 'hasCover': bool(cover_name),
                 'coverUrl': f'/music/cover/{save_name}' if cover_name else None,
                 'coverVersion': os.stat(os.path.join(self.runtime.MUSIC_DIR, cover_name)).st_mtime_ns if cover_name else None,
@@ -307,6 +330,7 @@ class MediaService:
             u.error(f'Failed to delete lyrics file: {e}')
 
         self.remove_music_cover_files(safe_name)
+        self.lipsync.wake.set()
 
         u.info(f'Music deleted: {safe_name}')
         return u.format_dict({'success': True, 'code': 'OK', 'deleted': safe_name})

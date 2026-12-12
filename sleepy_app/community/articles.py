@@ -84,11 +84,12 @@ class ArticleCommentStore:
         path = Path(self.manifest_path or os.environ.get('SLEEPY_ARTICLE_MANIFEST',
                     str((PROJECT_ROOT / 'article-comments-manifest.json'))))
         try:
-            stamp = (str(path), path.stat().st_mtime_ns, path.stat().st_size)
+            stat = path.stat()
+            stamp = (str(path), stat.st_mtime_ns, stat.st_size)
             with self._lock:
                 if stamp != self._manifest_stamp:
                     payload = json.loads(path.read_text(encoding='utf-8'))
-                    if payload.get('schema') != 1:
+                    if not isinstance(payload, dict) or payload.get('schema') != 1:
                         raise ValueError('unsupported manifest')
                     self._articles = {a['id']: a for a in payload['articles']}
                     self._manifest_stamp = stamp
@@ -123,17 +124,29 @@ class ArticleCommentStore:
         articles = {a['slug']: a['id'] for a in self._load_articles().values()
                     if a.get('slug') in wanted and not a.get('draft') and not a.get('encrypted')}
         result = dict.fromkeys(wanted, None)
-        if not articles:
-            return result
+        totals = self._published_counts(list(articles.values()))
+        result.update({slug: totals[ident] for slug, ident in articles.items()})
+        return result
+
+    def get_public_totals_by_id(self, ids):
+        articles = self._load_articles()
+        allowed = [key for key in dict.fromkeys(ids) if key in articles
+                   and not articles[key].get('draft') and not articles[key].get('encrypted')]
+        return self._published_counts(allowed)
+
+    def _published_counts(self, ids):
+        # Same public total as listing(), including replies and locked discussions.
+        if not ids:
+            return {}
         self.initialize()
-        placeholders = ','.join('?' for _ in articles)
+        placeholders = ','.join('?' for _ in ids)
         with self.community._connect() as db:
             rows = db.execute(
                 f"SELECT article_id,COUNT(*) n FROM article_comments WHERE status='published' "
-                f"AND article_id IN ({placeholders}) GROUP BY article_id", list(articles.values()))
-            totals = {row['article_id']: row['n'] for row in rows}
-        result.update({slug: totals.get(ident, 0) for slug, ident in articles.items()})
-        return result
+                f"AND article_id IN ({placeholders}) GROUP BY article_id", ids)
+            totals = dict.fromkeys(ids, 0)
+            totals.update({row['article_id']: row['n'] for row in rows})
+        return totals
 
     def context(self, article_id, payload, owner='', admin=False):
         article = self.article(article_id)
@@ -214,35 +227,48 @@ class ArticleCommentStore:
             self.require_discussion(block, owner, admin)
         visible = "status IN ('published','pending','rejected')" if admin else "status='published'"
         with self.community._connect() as db:
+            if root:
+                parent = db.execute(f'SELECT * FROM article_comments WHERE id=? AND article_id=? AND parent_id IS NULL AND {visible} AND {gate}', [root, article_id] + gate_args).fetchone()
+                if not parent:
+                    raise CommunityValidationError('invalid_parent', '讨论不可用')
+                rows = db.execute(f'SELECT * FROM article_comments WHERE root_id=? AND parent_id IS NOT NULL AND id>? AND {visible} ORDER BY id LIMIT 31', (root, after)).fetchall()
+                parent_ids = list({r['parent_id'] for r in rows[:30]})
+                targets = {}
+                if parent_ids:
+                    marks = ','.join('?' for _ in parent_ids)
+                    targets = {r['id']: r['nickname'] for r in db.execute(
+                        f"SELECT id,nickname FROM article_comments WHERE id IN ({marks}) AND status!='deleted'",
+                        parent_ids)}
+                comments = []
+                for row in rows[:30]:
+                    item = self.public(row, owner, admin)
+                    item['quote'] = parent['quote'] if parent['status'] != 'deleted' else ''
+                    item['reply_to_name'] = targets.get(row['parent_id'], '')
+                    comments.append(item)
+                return {'comments': comments, 'next_after': rows[29]['id'] if len(rows) > 30 else None}
             counts = {r['block_id'] or '': r['n'] for r in db.execute(
                 f"SELECT block_id,COUNT(*) n FROM article_comments WHERE article_id=? AND status='published' AND {gate} GROUP BY block_id", [article_id] + gate_args)}
             # The public total includes locked quiz discussions. Only the lists
             # and per-block counts are filtered by the visitor's vote access.
             public_count = db.execute("SELECT COUNT(*) FROM article_comments WHERE article_id=? AND status='published'",
                                       (article_id,)).fetchone()[0]
-            if root:
-                parent = db.execute(f'SELECT * FROM article_comments WHERE id=? AND article_id=? AND parent_id IS NULL AND {visible} AND {gate}', [root, article_id] + gate_args).fetchone()
-                if not parent:
-                    raise CommunityValidationError('invalid_parent', '讨论不可用')
-                rows = db.execute(f'SELECT * FROM article_comments WHERE root_id=? AND parent_id IS NOT NULL AND id>? AND {visible} ORDER BY id LIMIT 31', (root, after)).fetchall()
-                comments = []
-                for row in rows[:30]:
-                    item = self.public(row, owner, admin)
-                    item['quote'] = parent['quote'] if parent['status'] != 'deleted' else ''
-                    target = db.execute('SELECT nickname,status FROM article_comments WHERE id=?', (row['parent_id'],)).fetchone()
-                    item['reply_to_name'] = target['nickname'] if target and target['status'] != 'deleted' else ''
-                    comments.append(item)
-                return {'comments': comments, 'next_after': rows[29]['id'] if len(rows) > 30 else None}
             conditions, args = ['article_id=?', 'parent_id IS NULL', visible, gate], [article_id] + gate_args
             if block is not None:
                 conditions.append('block_id=?'); args.append(block)
             if before:
                 conditions.append('id<?'); args.append(before)
             rows = db.execute(f"SELECT * FROM article_comments WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT 21", args).fetchall()
+            roots = [r['id'] for r in rows[:20]]
+            reply_counts = {}
+            if roots:
+                marks = ','.join('?' for _ in roots)
+                reply_counts = {r['root_id']: r['n'] for r in db.execute(
+                    f"SELECT root_id,COUNT(*) n FROM article_comments WHERE root_id IN ({marks}) "
+                    f"AND parent_id IS NOT NULL AND {visible} GROUP BY root_id", roots)}
             comments = []
             for row in rows[:20]:
                 item = self.public(row, owner, admin)
-                item['reply_count'] = db.execute(f'SELECT COUNT(*) FROM article_comments WHERE root_id=? AND parent_id IS NOT NULL AND {visible}', (row['id'],)).fetchone()[0]
+                item['reply_count'] = reply_counts.get(row['id'], 0)
                 comments.append(item)
             return {'comments': comments, 'counts': counts, 'count': public_count, 'locked_blocks': locked,
                     'next_before': rows[19]['id'] if len(rows) > 20 else None}
@@ -291,6 +317,27 @@ def register_article_comments(app, services):
         response.headers['Cache-Control'] = 'private, no-store'
         response.headers['Vary'] = 'X-Community-Identity, X-Admin-Secret'
         return response
+
+    @app.post('/blog/community/articles/comment-counts')
+    def article_comment_counts():
+        """Read-only card totals. No identity, comment body or private post metadata."""
+        if request.content_length is not None and request.content_length > 8192:
+            return jsonify(success=False, code='too_large'), 413
+        raw = request.stream.read(8193)
+        if len(raw) > 8192:
+            return jsonify(success=False, code='too_large'), 413
+        try:
+            payload = json.loads(raw) if request.is_json else None
+        except (ValueError, RecursionError):
+            payload = None
+        ids = payload.get('articleIds') if isinstance(payload, dict) else None
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or any(
+                not isinstance(key, str) or not 1 <= len(key) <= 128 for key in ids):
+            return jsonify(success=False, code='invalid_article_ids'), 400
+        try:
+            return respond(counts=store.get_public_totals_by_id(ids))
+        except CommunityValidationError:
+            return jsonify(success=False, code='unavailable'), 503
 
     @app.route('/blog/community/articles/<article_id>/comments', methods=['GET', 'POST'])
     def article_comments(article_id):
