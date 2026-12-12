@@ -84,4 +84,6 @@ def create_app(paths=None):
     register_friend_feeds(app, paths)
     from sleepy_app.personal.diary import register_diary
     register_diary(app, runtime)
+    from sleepy_app.personal.idle import register_idle
+    register_idle(app, runtime)
     return app

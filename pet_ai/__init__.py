@@ -23,7 +23,7 @@ def _json_error(code: str, status: int) -> tuple[Response, int]:
     return jsonify({"success": False, "code": code}), status
 
 
-def _rate_limit_keys() -> tuple[str, str]:
+def pet_rate_keys() -> tuple[str, str]:
     client_id = request.headers.get("X-Client-ID", "").strip()[:80]
     remote = request.remote_addr or "unknown"
     salt = os.environ.get("SLEEPY_ANALYTICS_SALT", "pet-ai-rate-limit")
@@ -38,16 +38,17 @@ def _sse(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 
+def get_pet_service() -> PetAIService:
+    existing = current_app.extensions.get("pet_ai_service")
+    if existing is None:
+        existing = PetAIService(PetAIConfig.from_env())
+        current_app.extensions["pet_ai_service"] = existing
+    return existing
+
+
 def create_pet_ai_blueprint() -> Blueprint:
     blueprint = Blueprint("pet_ai", __name__)
     questions = load_questions()
-
-    def service() -> PetAIService:
-        existing = current_app.extensions.get("pet_ai_service")
-        if existing is None:
-            existing = PetAIService(PetAIConfig.from_env())
-            current_app.extensions["pet_ai_service"] = existing
-        return existing
 
     @blueprint.post("/pet/reply")
     def pet_reply():
@@ -62,9 +63,9 @@ def create_pet_ai_blueprint() -> Blueprint:
         except Exception:
             return _json_error("invalid_json", 400)
 
-        pet_service = service()
+        pet_service = get_pet_service()
         try:
-            pet_service.limiter.check_request(*_rate_limit_keys())
+            pet_service.limiter.check_request(*pet_rate_keys())
         except RateLimitExceeded:
             return _json_error("rate_limited", 429)
 

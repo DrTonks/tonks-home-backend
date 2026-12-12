@@ -12,16 +12,17 @@ def today():
     return datetime.now(SITE_TIME).date().isoformat()
 
 
-def register_diary(app, runtime):
-    @contextmanager
-    def connect():
-        store = runtime.community_store
-        Path(store.database_path).parent.mkdir(parents=True, exist_ok=True)
-        with store._connect() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS diary_pages (
-                day TEXT PRIMARY KEY, content TEXT NOT NULL, revision INTEGER NOT NULL)""")
-            yield db
+@contextmanager
+def connect_diary(runtime):
+    store = runtime.community_store
+    Path(store.database_path).parent.mkdir(parents=True, exist_ok=True)
+    with store._connect() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS diary_pages (
+            day TEXT PRIMARY KEY, content TEXT NOT NULL, revision INTEGER NOT NULL)""")
+        yield db
 
+
+def register_diary(app, runtime):
     def result(payload, status=200):
         response = jsonify(payload)
         response.cache_control.no_store = True
@@ -29,7 +30,7 @@ def register_diary(app, runtime):
 
     @app.get('/diary')
     def diary_index():
-        with connect() as db:
+        with connect_diary(runtime) as db:
             dates = [row['day'] for row in db.execute('SELECT day FROM diary_pages ORDER BY day DESC')]
             latest = db.execute('SELECT * FROM diary_pages WHERE day = ?', (dates[0],)).fetchone() if dates else None
         return result({'dates': dates, 'entry': dict(latest) if latest else None, 'today': today()})
@@ -46,7 +47,7 @@ def register_diary(app, runtime):
         if not valid or day > today():
             return result({'message': '请选择有效的日记日期'}, 400)
         if not writing:
-            with connect() as db:
+            with connect_diary(runtime) as db:
                 entry = db.execute('SELECT * FROM diary_pages WHERE day = ?', (day,)).fetchone()
             return result(dict(entry)) if entry else result({'message': '这一天没有日记'}, 404)
 
@@ -61,7 +62,7 @@ def register_diary(app, runtime):
         if type(revision) is not int or not 0 <= revision < 2**63 - 1:
             return result({'message': '日记版本有误'}, 400)
         content = content.strip()
-        with connect() as db:
+        with connect_diary(runtime) as db:
             if revision == 0:
                 if day != today():
                     return result({'message': '仅可新增今天的日记'}, 400)

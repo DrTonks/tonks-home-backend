@@ -1,0 +1,93 @@
+from contextlib import ExitStack
+from datetime import datetime
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from sleepy_app.app import create_app
+
+LINES = {'static': '它把思念藏进了旋律里。', 'live2d': '这段旋律听起来很适合哼唱呢！'}
+
+
+class IdleTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(patch.dict(os.environ, {
+            'SLEEPY_DATA_DIR': directory, 'SLEEPY_ENV_FILE': directory + '/missing',
+            'SLEEPY_ADMIN_SECRET': 'test-only',
+        }, clear=True))
+        self.day = stack.enter_context(patch('sleepy_app.personal.diary.today', return_value='2026-12-12'))
+        app = create_app()
+        self.client = app.test_client()
+        self.store = app.extensions['sleepy_runtime'].recommendation_store
+        self.ai = app.extensions['pet_ai_service'] = Mock()
+        self.ai.search.search.return_value = [{'title': '小半', 'snippet': '一首歌'}]
+        self.ai.provider.chat.return_value = {'content': json.dumps(LINES)}
+
+    def add(self, title='小半', time='2026-12-09T16:00:00+00:00'):
+        return self.store.create('music', title, '某访客', '某城市', now=datetime.fromisoformat(time))
+
+    def index(self):
+        return self.client.get('/pet/idle').get_json()
+
+    def test_dates_title_filter_and_privacy(self):
+        self.day.return_value = '2026-12-11'
+        self.client.post('/diary/2026-12-11', json={'content': '私密正文', 'revision': 0},
+                         headers={'X-Admin-Secret': 'test-only'})
+        self.assertFalse(self.index()['diary'])
+        self.day.return_value = '2026-12-12'
+        self.add('昨天以前', '2026-12-09T15:59:59+00:00')
+        self.add('https://example.org')
+        self.add('联系我123456')
+        self.add()
+        self.add('《小半》')
+        data = self.index()
+        self.assertTrue(data['diary'])
+        self.assertEqual(len(data['topics']), 1)
+        self.assertNotIn('私密正文', str(data))
+        self.assertNotIn('某访客', str(data))
+        self.assertNotIn('小半', str(data))
+        self.ai.search.search.assert_not_called()
+        self.day.return_value = '2026-12-13'
+        self.assertEqual(self.index(), {'day': '2026-12-13', 'diary': False, 'topics': []})
+
+    def test_one_search_two_voices_and_deletion(self):
+        row = self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        self.assertEqual(self.client.post('/pet/idle/' + 'f' * 24).status_code, 404)
+        self.assertEqual(self.client.post(path, json={'query': 'wrong'}).json['lines'], LINES)
+        self.assertEqual(self.client.post(path).json['title'], '小半')
+        self.ai.search.search.assert_called_once_with('小半 歌曲')
+        self.ai.provider.chat.assert_called_once()
+        self.assertNotIn('某城市', str(self.ai.provider.chat.call_args))
+        self.store.delete(row['id'])
+        self.assertEqual(self.client.post(path).status_code, 404)
+
+    def test_contention_and_search_failure_never_invent_a_reply(self):
+        self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        inner = []
+        def busy(_):
+            inner.append(self.client.post(path).status_code)
+            return []
+        self.ai.search.search.side_effect = busy
+        self.assertEqual(self.client.post(path).status_code, 204)
+        self.assertEqual(inner, [204])
+        self.assertEqual(self.index()['topics'], [])
+        self.assertEqual(self.client.post(path).status_code, 204)
+        self.ai.search.search.assert_called_once()
+        self.ai.provider.chat.assert_not_called()
+
+    def test_disabled_search_and_malformed_replies(self):
+        self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        self.ai.search.available = False
+        self.assertEqual(self.client.post(path).status_code, 204)
+        self.ai.search.search.assert_not_called()
+        self.ai.search.available = True
+        self.ai.provider.chat.return_value = {'content': 'invalid'}
+        self.assertEqual(self.client.post(path).status_code, 204)

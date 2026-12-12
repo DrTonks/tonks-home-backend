@@ -57,6 +57,8 @@
 | GET | `/github/stats` | 无 | GitHub 统计 |
 | GET | `/images/<filename>` | 无 | 博客项目/时光机图片 |
 | POST | `/pet/reply` | 无（服务端限流） | 桌宠单轮 AI 回复，支持 JSON/SSE |
+| GET | `/pet/idle` | 公开 | 昨日日记标记和近期推荐标识 |
+| POST | `/pet/idle/<key>` | 公开（生成限流） | [推荐闲聊短评](docs/PET_SEARCH.md#主页闲聊) |
 | POST | `/pet/recommendations` | 无（服务端限流） | 向网站作者提交歌/书/游戏/番剧推荐 |
 | GET | `/pet/recommendations` | 管理员 | 查询推荐，可按日期和分类筛选 |
 | DELETE | `/pet/recommendations/<id>` | 管理员 | 删除一条推荐 |

@@ -115,6 +115,11 @@ class RecommendationStore:
         with self._connect() as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS pet_idle_cache (
+                    topic TEXT PRIMARY KEY,
+                    expires INTEGER NOT NULL,
+                    lines TEXT
+                );
                 CREATE TABLE IF NOT EXISTS pet_recommendations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     category TEXT NOT NULL
