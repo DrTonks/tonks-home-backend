@@ -177,6 +177,7 @@ class AllApiRoutesTest(unittest.TestCase):
         expected = {
             ("GET", "/blog/community/polls/<ident>"),
             ("POST", "/blog/community/polls/<ident>"),
+            ("GET", "/blog/community/drift"),
             ("POST", "/blog/community/articles/comment-counts"),
             ("GET", "/blog/community/articles/<article_id>/comments"),
             ("POST", "/blog/community/articles/<article_id>/comments"),

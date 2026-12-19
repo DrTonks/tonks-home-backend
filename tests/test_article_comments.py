@@ -27,6 +27,93 @@ class ArticleCommentsTests(unittest.TestCase):
         context,parent=self.store.context('a_one',payload)
         return self.store.create(validate_comment_payload('about',payload),context,parent,'actor','owner','published','test')
 
+    def test_drift_keeps_public_messages_without_an_article_manifest(self):
+        app = Flask(__name__)
+        register_article_comments(app, {'community_store': self.community})
+        app.extensions['article_comments'].manifest_path = self.manifest
+        self.manifest.unlink()
+        for page, status in [('friends','published'), ('about','published'), ('about','pending')]:
+            submission = validate_comment_payload(page, {**self.payload, 'content':'消息' * 60})
+            self.community.create_comment(submission, 'author', status=status)
+        items = app.test_client().get('/blog/community/drift').get_json()['items']
+        self.assertEqual({x['page'] for x in items}, {'about', 'friends'})
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertEqual(set(item), {'page', 'id', 'nickname', 'text', 'created_at'})
+            self.assertEqual(len(item['text']), 96)
+
+    def test_public_drift_never_uses_admin_or_owner_visibility(self):
+        app = Flask(__name__)
+        register_article_comments(app, {'community_store': self.community})
+        app.extensions['article_comments'].manifest_path = self.manifest
+        self.article['slug'] = 'test/article'
+        self.manifest.write_text(json.dumps({'schema': 1, 'articles':[self.article]}), encoding='utf8')
+        self.create(content='公开段评')
+        self.create(content='待审核')
+        self.create(content='投票讨论')
+        with self.community._connect() as db:
+            db.execute("UPDATE article_comments SET status='pending' WHERE id=2")
+            db.execute("UPDATE article_comments SET block_id='poll:1' WHERE id=3")
+            db.execute("CREATE TABLE diary_pages (day TEXT PRIMARY KEY, content TEXT)")
+            db.executemany("INSERT INTO diary_pages VALUES(?,?)", [('2020-01-01','日记'),('2999-01-01','未来')])
+            db.commit()
+        def feed():
+            result = app.test_client().get('/blog/community/drift', headers={'X-Admin-Secret':'example'})
+            self.assertEqual(result.status_code, 200)
+            return result.get_json()['items']
+        entries = feed()
+        self.assertEqual([v['text'] for v in entries], ['公开段评','日记'])
+        self.assertEqual(set(entries[0]), {'id','article','slug','nickname','text','page','created_at'})
+        self.article['encrypted'] = True
+        self.manifest.write_text(json.dumps({'schema': 1, 'articles':[self.article]}), encoding='utf8')
+        self.assertEqual([v['text'] for v in feed()], ['日记'])
+
+    def test_drift_limits_sources_independently_and_projects_only_public_fields(self):
+        from collections import Counter
+        from unittest.mock import Mock
+        recommendations = Mock()
+        recommendations.list.return_value = [
+            dict(user_name='访客', content='小王子', created_at='2026-01-10T00:00:00Z', city='秘密')
+        ]
+        app = Flask(__name__)
+        register_article_comments(app, {'community_store': self.community, 'recommendation_store': recommendations})
+        app.extensions['article_comments'].manifest_path = self.manifest
+        self.article['slug'] = 'test/article'
+        hidden = dict(self.article, id='hidden', encrypted=True)
+        self.manifest.write_text(json.dumps({'schema': 1, 'articles':[self.article, hidden]}), encoding='utf8')
+        self.create(block_id=None)
+        self.create()
+        self.community.create_comment(validate_comment_payload('friends', self.payload), 'actor', status='published')
+        with self.community._connect() as db:
+            for table, ident, copies in [('article_comments', 1, 51), ('article_comments', 2, 104),
+                                         ('community_comments', 1, 31)]:
+                cols = ','.join(r['name'] for r in db.execute(f'PRAGMA table_info({table})') if r['name'] != 'id')
+                db.executemany(f'INSERT INTO {table} ({cols}) SELECT {cols} FROM {table} WHERE id=?',
+                               [(ident,)] * copies)
+            # The newest 251 published comments belong to a now-encrypted article.
+            db.executemany("INSERT INTO article_comments SELECT NULL, 'hidden', " +
+                           ','.join(r['name'] for r in db.execute("PRAGMA table_info(article_comments)")
+                                    if r['name'] not in ('id','article_id')) +
+                           " FROM article_comments WHERE id=?", [(1,)] * 251)
+            db.execute("CREATE TABLE diary_pages (day TEXT PRIMARY KEY, content TEXT)")
+            db.executemany("INSERT INTO diary_pages VALUES(?,?)",
+                           [(f'2020-01-{n:02}', '开头。**第二句**！\n第三句？') for n in range(1, 32)])
+            db.commit()
+        items = app.test_client().get('/blog/community/drift').get_json()['items']
+        self.assertEqual(Counter(x['page'] for x in items),
+                         dict(article=50, paragraph=50, friends=30, diary=30, recommendation=1))
+        self.assertEqual(next(x['sentences'] for x in items if x['page']=='diary'), ['开头。','第二句！','第三句？'])
+        recommendations.list.assert_called_once_with(limit=30)
+        self.assertEqual(items[-1], dict(page='recommendation', nickname='访客', text='小王子',
+                                         created_at='2026-01-10T00:00:00Z'))
+
+    def test_drift_diary_samples_entire_page_and_handles_long_lines(self):
+        from sleepy_app.community.drift import diary_sentences
+        self.assertEqual(diary_sentences('![图](img.png) :smile: https://example.org'), [])
+        self.assertEqual(diary_sentences('长' * 50), ['长' * 24 + '…'])
+        lines = diary_sentences(''.join(f'句子{n}。' for n in range(20)))
+        self.assertEqual((len(lines), lines[0], lines[-1]), (8, '句子0。', '句子19。'))
+
     def test_avatar_non_qq_is_local_and_qq_keeps_redirect(self):
         app = Flask(__name__)
         register_article_comments(app, {

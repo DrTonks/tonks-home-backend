@@ -318,6 +318,11 @@ def register_article_comments(app, services):
         response.headers['Vary'] = 'X-Community-Identity, X-Admin-Secret'
         return response
 
+    @app.get('/blog/community/drift')
+    def public_drift():
+        from sleepy_app.community.drift import public_excerpts
+        return respond(items=public_excerpts(store, services.get('recommendation_store')))
+
     @app.post('/blog/community/articles/comment-counts')
     def article_comment_counts():
         """Read-only card totals. No identity, comment body or private post metadata."""

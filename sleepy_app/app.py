@@ -66,6 +66,7 @@ def create_app(paths=None):
     app.after_request(runtime.common_security.add_configured_cors_headers)
     app.before_request(runtime.status_service.track_online)
     register_article_comments(app, {
+        'recommendation_store': runtime.recommendation_store,
         'community_store': runtime.community_store,
         'community_comment_limiter': runtime.community_comment_limiter,
         'comment_moderator': runtime.comment_moderator,
