@@ -73,7 +73,7 @@ class ArticleCommentsTests(unittest.TestCase):
         from unittest.mock import Mock
         recommendations = Mock()
         recommendations.list.return_value = [
-            dict(user_name='访客', content='小王子', created_at='2026-01-10T00:00:00Z', city='秘密')
+            dict(category='book', user_name='访客', content='小王子', created_at='2026-01-10T00:00:00Z', city='秘密')
         ]
         app = Flask(__name__)
         register_article_comments(app, {'community_store': self.community, 'recommendation_store': recommendations})
@@ -104,13 +104,26 @@ class ArticleCommentsTests(unittest.TestCase):
                          dict(article=50, paragraph=50, friends=30, diary=30, recommendation=1))
         self.assertEqual(next(x['sentences'] for x in items if x['page']=='diary'), ['开头。','第二句！','第三句？'])
         recommendations.list.assert_called_once_with(limit=30)
-        self.assertEqual(items[-1], dict(page='recommendation', nickname='访客', text='小王子',
+        self.assertEqual(items[-1], dict(page='recommendation', category='book', nickname='访客', text='小王子',
                                          created_at='2026-01-10T00:00:00Z'))
+
+    def test_drift_recommendations_never_reveal_older_than_public_category_list(self):
+        from sleepy_app.personal.recommendation_store import RecommendationStore
+        recommendations = RecommendationStore(str(self.path / 'recommendations.sqlite3'))
+        for n in range(12):
+            recommendations.create('book', f'书{n}', '访客', '秘密')
+        recommendations.create('music', '音乐', '访客', '秘密')
+        app = Flask(__name__)
+        register_article_comments(app, {'community_store': self.community, 'recommendation_store': recommendations})
+        result = app.test_client().get('/blog/community/drift', headers={'X-Admin-Secret':'example'})
+        self.assertEqual([x['text'] for x in result.get_json()['items']],
+                         ['音乐'] + [f'书{n}' for n in range(11, 1, -1)])
 
     def test_drift_diary_samples_entire_page_and_handles_long_lines(self):
         from sleepy_app.community.drift import diary_sentences
-        self.assertEqual(diary_sentences('![图](img.png) :smile: https://example.org'), [])
+        self.assertEqual(diary_sentences('![图](img.png) :smile: :laopu:happy-1: :unicode:2: https://example.org'), [])
         self.assertEqual(diary_sentences('长' * 50), ['长' * 24 + '…'])
+        self.assertEqual(diary_sentences('长' * 50 + '，最后一句。'), ['最后一句。'])
         lines = diary_sentences(''.join(f'句子{n}。' for n in range(20)))
         self.assertEqual((len(lines), lines[0], lines[-1]), (8, '句子0。', '句子19。'))
 

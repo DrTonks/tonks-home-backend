@@ -1,19 +1,24 @@
 """Public excerpts for the collapsed homepage, independent of viewer privileges."""
+from collections import Counter
 import logging
 import re
 import sqlite3
 
 from sleepy_app.community.store import CommunityValidationError
 from sleepy_app.personal.diary import today
+from sleepy_app.personal.recommendation_store import ALLOWED_RECOMMENDATION_CATEGORIES
 
 
 def diary_sentences(content):
     """Prefer short, intact sentences. Sample across a long page, not just the lead."""
-    text = re.sub(r'!\[[^\]]*\]\([^)]*\)|https?://\S+|:[\w-]+:', '', content)
+    text = re.sub(r'!\[[^\]]*\]\([^)]*\)|https?://\S+|:[a-zA-Z][a-zA-Z0-9_-]*(?::[a-zA-Z0-9_-]+)?:', '', content)
     text = re.sub(r'[*~_\x60#]', '', text)
     parts = re.split(r'(?<=[。！？!?；;])(?=[^。！？!?；;”」])|[\r\n]+', text)
     lines = list(dict.fromkeys(' '.join(p.split()) for p in parts if re.search(r'\w', p)))
     short = [p for p in lines if len(p) <= 24]
+    if not short:
+        clauses = re.split(r'(?<=[，,、：:])|\n', '\n'.join(lines))
+        short = [p.strip() for p in clauses if 1 < len(p.strip()) <= 24 and re.search(r'\w', p)]
     if not short:
         short = [p[:24] + '…' for p in lines]
     if len(short) > 8:
@@ -62,8 +67,14 @@ def public_excerpts(store, recommendations):
 
     if recommendations is not None:
         try:
+            # Match the public inbox's latest-ten-per-category visibility.
+            seen = Counter()
             for row in recommendations.list(limit=30):
-                items.append(dict(page='recommendation', nickname=row['user_name'],
+                category = row['category']
+                if category not in ALLOWED_RECOMMENDATION_CATEGORIES or seen[category] >= 10:
+                    continue
+                seen[category] += 1
+                items.append(dict(page='recommendation', category=category, nickname=row['user_name'],
                                   text=row['content'][:96], created_at=row['created_at']))
         except sqlite3.Error:
             logging.getLogger(__name__).warning("Recommendation excerpts unavailable", exc_info=True)
