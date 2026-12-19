@@ -1,0 +1,127 @@
+from contextlib import ExitStack
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from sleepy_app.app import create_app
+from sleepy_app.personal import diary
+from pet_ai.rate_limit import RateLimitExceeded
+
+LINES = {'static': '那段留白，倒是很有意思。', 'live2d': '今天的结尾有点可爱哦！'}
+DAY = '2026-12-12'
+
+
+class DiaryReactionTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        folder = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(patch.dict(os.environ, {
+            'SLEEPY_DATA_DIR': folder, 'SLEEPY_ENV_FILE': folder + '/missing',
+        }, clear=True))
+        self.today = stack.enter_context(patch.object(diary, 'today', return_value=DAY))
+        self.app = create_app()
+        self.client = self.app.test_client()
+        self.runtime = self.app.extensions['sleepy_runtime']
+        self.ai = self.app.extensions['pet_ai_service'] = Mock()
+        self.ai.provider.chat.return_value = {'content': json.dumps(LINES)}
+        self.ai.search.search.return_value = [{'title': '示例', 'snippet': '公开内容'}]
+        self.save(DAY, '看了电影《示例》，感觉很好。')
+
+    def save(self, day, text):
+        with diary.connect_diary(self.runtime) as db:
+            db.execute('INSERT INTO diary_pages VALUES (?,?,1) ON CONFLICT(day) '
+                       'DO UPDATE SET content=excluded.content,revision=revision+1', (day, text))
+
+    def ask(self, day=DAY, revision=1, **extra):
+        return self.client.post('/pet/diary/' + day, json={'revision': revision, **extra})
+
+    def test_only_published_dates_and_current_revision(self):
+        for day in ('invalid', '2026-12-13', '20261212'):
+            self.assertEqual(self.ask(day).status_code, 400)
+        self.assertEqual(self.ask('2026-12-11').status_code, 404)
+        self.assertEqual(self.ask(revision=True).status_code, 400)
+        self.assertEqual(self.ask(revision=2).status_code, 409)
+        self.assertEqual(self.ask(content='编辑中的内容').status_code, 400)
+        self.ai.provider.chat.assert_not_called()
+
+    def test_bounded_history_search_and_shared_cache(self):
+        for i in range(7, 12):
+            self.save('2026-12-%02d' % i, '内容' + str(i) + '电影《旧作品》')
+        self.save('2026-12-13', '后来的文章')
+        first = self.ask()
+        self.assertTrue(first.cache_control.no_store)
+        self.assertEqual(first.json, {'lines': LINES})
+        self.assertEqual(self.ask().json, first.json)
+        self.ai.provider.chat.assert_called_once()
+        self.ai.search.search.assert_called_once_with('示例 电影')
+        self.ai.limiter.check_request.assert_called_once()
+        messages = self.ai.provider.chat.call_args.args[0]
+        data = json.loads(messages[1]['content'])
+        self.assertEqual(len(data['earlier']), 3)
+        self.assertIn('内容11', data['earlier'][0])
+        self.assertNotIn('后来的文章', str(messages))
+        self.assertNotIn('内容8', str(messages))
+        self.save('2026-12-11', '修改')
+        self.assertEqual(self.ask().status_code, 200)
+        self.today.return_value = '2026-12-13'
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.ai.provider.chat.call_count, 3)
+
+    def test_pending_generation_and_stale_write(self):
+        def delayed(*args, **kwargs):
+            self.assertEqual(self.ask().status_code, 202)
+            self.save(DAY, '修改过的日记')
+            return {'content': json.dumps(LINES)}
+        self.ai.provider.chat.side_effect = delayed
+        self.assertEqual(self.ask().status_code, 204)
+        self.assertEqual(self.ask().status_code, 409)
+        self.ai.provider.chat.side_effect = None
+        self.assertEqual(self.ask(revision=2).status_code, 200)
+        self.assertEqual(self.ai.provider.chat.call_count, 2)
+
+    def test_waiter_from_yesterday_cannot_replace_todays_result(self):
+        tomorrow = '2026-12-13'
+        self.today.return_value = tomorrow
+        self.assertEqual(self.ask().status_code, 200)
+        self.today.side_effect = [DAY, tomorrow]
+        self.assertEqual(self.ask().status_code, 204)
+        self.today.side_effect = None
+        self.assertEqual(self.ask().json, {'lines': LINES})
+        self.ai.provider.chat.assert_called_once()
+
+    def test_midnight_during_generation(self):
+        def delayed(*args, **kwargs):
+            self.today.return_value = '2026-12-13'
+            return {'content': json.dumps(LINES)}
+        self.ai.provider.chat.side_effect = delayed
+        self.assertEqual(self.ask().status_code, 204)
+
+    def test_quiet_failure_and_retry_backoff(self):
+        self.ai.provider.chat.return_value = {'content': '{"static":"<script>","live2d":"bad"}'}
+        for _ in range(2):
+            self.assertEqual(self.ask().status_code, 204)
+        self.ai.provider.chat.assert_called_once()
+
+    def test_search_failure_and_private_titles(self):
+        self.ai.search.search.side_effect = RuntimeError()
+        self.assertEqual(self.ask().status_code, 200)
+        for i, text in enumerate(('私人记录', '电影《电话123456》', '电影《https://abc》', '电影《ｗｗｗ示例》'), 2):
+            self.save(DAY, text)
+            self.assertEqual(self.ask(revision=i).status_code, 200)
+        self.ai.search.search.assert_called_once()
+
+    def test_daily_limit_and_disabled(self):
+        os.environ['SLEEPY_DIARY_AI_DAILY_LIMIT'] = '0'
+        self.assertEqual(self.ask().status_code, 204)
+        os.environ['SLEEPY_DIARY_AI_DAILY_LIMIT'] = '1'
+        self.ai.limiter.check_request.side_effect = RateLimitExceeded()
+        self.assertEqual(self.ask().status_code, 429)
+        self.ai.limiter.check_request.side_effect = None
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.ask().status_code, 200)
+        self.save(DAY, '日记修改')
+        self.assertEqual(self.ask(revision=2).status_code, 429)
+        self.ai.provider.chat.assert_called_once()

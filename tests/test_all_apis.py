@@ -242,6 +242,7 @@ class AllApiRoutesTest(unittest.TestCase):
             ("GET", "/todos"),
             ("POST", "/todos"),
             ("POST", "/pet/reply"),
+            ("POST", "/pet/diary/<day>"),
             ("GET", "/pet/idle"),
             ("POST", "/pet/idle/<key>"),
             ("GET", "/pet/recommendations"),
