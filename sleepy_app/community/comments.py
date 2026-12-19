@@ -1,10 +1,7 @@
 """community/comments business operations and HTTP handlers. State is application-scoped."""
-from sleepy_app.community.avatars import community_avatar_svg, community_qq_number, community_qq_avatar_url
+from sleepy_app.community.avatar_response import avatar_response, preview_url
 import sleepy_app.common.responses as u
-from flask import Response, redirect, request
-import urllib.request
-import urllib.error
-import urllib.parse
+from flask import request
 from sleepy_app.community.store import CommunityRateLimitExceeded, CommunityValidationError, community_limit_from_env, normalize_comment_page, normalize_email, normalize_like_target, validate_comment_payload
 from sleepy_app.community.moderation import ModerationResult
 
@@ -21,37 +18,35 @@ class CommentService:
             if not isinstance(payload, dict):
                 raise CommunityValidationError('invalid_payload', 'request body must be an object')
             email = normalize_email(payload.get('email'))
+            website = payload.get('website', '')
+            if not isinstance(website, str) or len(website) > 300:
+                raise CommunityValidationError('invalid_website', 'website is invalid')
         except CommunityValidationError as exc:
             return self.runtime.common_security.reterr(code=exc.code, message=exc.message), 400
         except Exception:
             return self.runtime.common_security.reterr(code='bad request', message='invalid JSON body'), 400
 
-        qq_number = community_qq_number(email)
-        if qq_number:
-            avatar_url = community_qq_avatar_url(qq_number)
-        else:
-            avatar_url = 'data:image/svg+xml,' + urllib.parse.quote(community_avatar_svg(email), safe='')
+        local = payload.get('fallback') is True
+        # Legacy previews omitted the website even if one was saved.
+        if not local and 'website' in payload:
+            ip_key, _ = self.runtime.common_security.get_community_rate_limit_keys(request)
+            try:
+                self.runtime.avatar_preview_limiter.check(ip_key)
+            except CommunityRateLimitExceeded:
+                local = True
+        avatar_url = preview_url(email, website if 'website' in payload else None, local)
         response = u.format_dict({'success': True, 'avatar_url': avatar_url})
         response.headers['Cache-Control'] = 'no-store'
         return response
 
 
     def blog_community_avatar(self, comment_id):
-        """Use QQ avatars for numeric QQ mailboxes, otherwise a private local SVG."""
+        """Resolve a published message using its saved identity."""
         avatar = self.runtime.community_store.get_comment_avatar(comment_id)
         if avatar is None:
             return self.runtime.common_security.reterr(code='not found', message='avatar not found'), 404
 
-        fallback = request.args.get('fallback', '')
-        qq_number = community_qq_number(avatar['email'])
-        if qq_number and not fallback:
-            response = redirect(community_qq_avatar_url(qq_number), code=302)
-            response.headers['Cache-Control'] = 'public, max-age=3600'
-        else:
-            response = Response(community_avatar_svg(avatar['email']), mimetype='image/svg+xml')
-            response.headers['Cache-Control'] = 'public, max-age=86400'
-            response.headers['Content-Security-Policy'] = "default-src 'none'"
-        return response
+        return avatar_response(avatar, bool(request.args.get('fallback')))
 
 
     def blog_feedback_avatar(self, message_id):
@@ -59,16 +54,7 @@ class CommentService:
         avatar = self.runtime.community_store.get_feedback_avatar(message_id)
         if avatar is None:
             return self.runtime.common_security.reterr(code='not found', message='avatar not found'), 404
-        fallback = request.args.get('fallback', '')
-        qq_number = community_qq_number(avatar['email'])
-        if qq_number and not fallback:
-            response = redirect(community_qq_avatar_url(qq_number), code=302)
-            response.headers['Cache-Control'] = 'public, max-age=3600'
-        else:
-            response = Response(community_avatar_svg(avatar['email']), mimetype='image/svg+xml')
-            response.headers['Cache-Control'] = 'public, max-age=86400'
-            response.headers['Content-Security-Policy'] = "default-src 'none'"
-        return response
+        return avatar_response(avatar, bool(request.args.get('fallback')))
 
 
     def blog_feedback_room_avatar(self, message_id):
@@ -76,16 +62,7 @@ class CommentService:
         avatar = self.runtime.community_store.get_feedback_room_avatar(message_id)
         if avatar is None:
             return self.runtime.common_security.reterr(code='not found', message='avatar not found'), 404
-        fallback = request.args.get('fallback', '')
-        qq_number = community_qq_number(avatar['email'])
-        if qq_number and not fallback:
-            response = redirect(community_qq_avatar_url(qq_number), code=302)
-            response.headers['Cache-Control'] = 'public, max-age=3600'
-        else:
-            response = Response(community_avatar_svg(avatar['email']), mimetype='image/svg+xml')
-            response.headers['Cache-Control'] = 'public, max-age=86400'
-            response.headers['Content-Security-Policy'] = "default-src 'none'"
-        return response
+        return avatar_response(avatar, bool(request.args.get('fallback')))
 
 
     def blog_community_likes(self):

@@ -965,12 +965,12 @@ class CommunityStore:
         self.initialize()
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT email, nickname FROM community_comments WHERE id = ? AND status = 'published'",
+                "SELECT email, nickname, website FROM community_comments WHERE id = ? AND status = 'published'",
                 (int(comment_id),),
             ).fetchone()
         if row is None:
             return None
-        return {"email": str(row["email"]), "nickname": str(row["nickname"])}
+        return {"email": str(row["email"]), "nickname": str(row["nickname"]), "website": str(row["website"] or "")}
 
     def delete_comment(self, comment_id: int) -> list[int]:
         self.initialize()
@@ -1636,14 +1636,14 @@ class CommunityStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT email, nickname FROM community_feedback_room_messages
+                SELECT email, nickname, website FROM community_feedback_room_messages
                 WHERE id = ? AND status = 'published'
                 """,
                 (int(message_id),),
             ).fetchone()
         if row is None:
             return None
-        return {"email": str(row["email"]), "nickname": str(row["nickname"])}
+        return {"email": str(row["email"]), "nickname": str(row["nickname"]), "website": str(row["website"] or "")}
 
     def merge_feedback_topics(
         self,
@@ -1728,14 +1728,14 @@ class CommunityStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT email, nickname FROM community_feedback_messages
+                SELECT email, nickname, website FROM community_feedback_messages
                 WHERE id = ? AND status = 'published'
                 """,
                 (int(message_id),),
             ).fetchone()
         if row is None:
             return None
-        return {"email": str(row["email"]), "nickname": str(row["nickname"])}
+        return {"email": str(row["email"]), "nickname": str(row["nickname"]), "website": str(row["website"] or "")}
 
     def create_friend_application(
         self,

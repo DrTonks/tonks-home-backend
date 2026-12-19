@@ -33,8 +33,8 @@ def community_qq_number(email):
 def community_gravatar_url(email):
     """Build a Gravatar URL from the private, normalized email value."""
     normalized = str(email or '').strip().casefold()
-    email_hash = hashlib.md5(normalized.encode('utf-8')).hexdigest()
-    return f'https://www.gravatar.com/avatar/{email_hash}?s=96&d=404'
+    email_hash = hashlib.sha256(normalized.encode('utf-8')).hexdigest()
+    return f'https://gravatar.com/avatar/{email_hash}?s=96&d=404'
 
 def community_qq_avatar_url(qq_number):
     """Build the primary QQ avatar URL from a validated numeric UIN."""

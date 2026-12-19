@@ -1122,7 +1122,8 @@ class AllApiRoutesTest(unittest.TestCase):
         self.assertEqual(local.status_code, 200)
         self.assertEqual(local.mimetype, "image/svg+xml")
 
-    def test_non_qq_avatars_are_local_and_match_preview(self):
+    @mock.patch('sleepy_app.community.avatar_response.remote_photo', return_value=None)
+    def test_no_remote_avatar_is_local_and_matches_preview(self, remote):
         import urllib.parse
         email = 'visitor@example.com'
         preview = self.json(self.client.post('/blog/community/avatar-preview', json={'email': email}))
@@ -1140,7 +1141,41 @@ class AllApiRoutesTest(unittest.TestCase):
                     self.assertEqual(response.get_data(as_text=True), svg)
                     self.assertNotIn('Location', response.headers)
 
-    def test_blog_community_avatar_preview_uses_private_email_derivation(self):
+    @mock.patch('sleepy_app.community.avatar_response.remote_photo', return_value=('image/png', b'photo'))
+    def test_website_in_preview_and_public_avatar_routes(self, remote):
+        identity = {'email': 'test@example.org', 'website': 'https://github.com/octocat'}
+        for bad_site in (None, False, []):
+            invalid = self.client.post('/blog/community/avatar-preview', json={**identity, 'website': bad_site})
+            self.assertEqual(invalid.status_code, 400)
+        remote.assert_not_called()
+        result = self.json(self.client.post('/blog/community/avatar-preview', json=identity))
+        self.assertEqual(result['avatar_url'], 'data:image/png;base64,cGhvdG8=')
+        for route, getter in [('/blog/community/avatar/8', 'get_comment_avatar'),
+                              ('/blog/community/feedback/avatar/8', 'get_feedback_avatar'),
+                              ('/blog/community/feedback/room-avatar/8', 'get_feedback_room_avatar')]:
+            with self.subTest(route=route), mock.patch.object(backend.community_store, getter, return_value=identity):
+                photo = self.client.get(route)
+                self.assertEqual((photo.mimetype, photo.data), ('image/png', b'photo'))
+                self.assertNotIn('Location', photo.headers)
+                self.assertEqual(self.client.get(route + '?fallback=1').mimetype, 'image/svg+xml')
+        self.assertEqual(remote.call_args_list, [mock.call(identity['email'], identity['website'])] * 4)
+
+    @mock.patch('sleepy_app.community.avatar_response.remote_photo', return_value=None)
+    def test_preview_limit_uses_local_avatar_and_preserves_legacy_privacy(self, remote):
+        with mock.patch.object(backend.runtime, 'avatar_preview_limiter', backend.CommunityBurstLimiter(1)):
+            def preview(**extra):
+                response = self.client.post('/blog/community/avatar-preview',
+                                            json={'email': 'test@example.org', **extra})
+                return self.json(response)['avatar_url']
+            self.assertTrue(preview().startswith('data:image/svg+xml,'))
+            preview(website='', fallback=True)
+            remote.assert_not_called()
+            preview(website='')
+            self.assertTrue(preview(website='').startswith('data:image/svg+xml,'))
+            remote.assert_called_once_with('test@example.org', '')
+
+    @mock.patch('sleepy_app.community.avatar_response.remote_photo', return_value=None)
+    def test_blog_community_avatar_preview_uses_private_email_derivation(self, remote):
         qq = self.json(
             self.client.post(
                 "/blog/community/avatar-preview",
@@ -1158,6 +1193,7 @@ class AllApiRoutesTest(unittest.TestCase):
             json={"email": "not-an-email"},
         )
 
+        remote.assert_not_called()
         self.assertTrue(qq["success"])
         self.assertEqual(
             qq["avatar_url"],

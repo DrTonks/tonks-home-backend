@@ -6,7 +6,6 @@ from sleepy_app.common.logging import configure_community_logging, configure_pet
 from sleepy_app.config import Paths
 from sleepy_app.runtime import Runtime
 from sleepy_app.community.articles import register_article_comments
-from sleepy_app.community.avatars import community_qq_number, community_avatar_svg, community_qq_avatar_url
 
 def create_app(paths=None):
     load_env_file(os.environ.get('SLEEPY_ENV_FILE') or None)
@@ -74,9 +73,6 @@ def create_app(paths=None):
         'get_community_owner_hash': runtime.common_security.get_community_owner_hash,
         'get_community_actor_hash': runtime.common_security.get_community_actor_hash,
         'get_community_rate_limit_keys': runtime.common_security.get_community_rate_limit_keys,
-        'community_qq_number': community_qq_number,
-        'community_avatar_svg': community_avatar_svg,
-        'community_qq_avatar_url': community_qq_avatar_url,
     })
     app.extensions["article_comments"].manifest_path = paths.article_manifest
     from sleepy_app.community.polls import register_polls

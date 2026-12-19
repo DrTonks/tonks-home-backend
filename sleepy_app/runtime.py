@@ -32,6 +32,7 @@ class Runtime:
         self.community_store = CommunityStore(paths.community_db)
         self.comment_moderator = CommentModerationService()
         self.community_comment_limiter = CommunityBurstLimiter(community_limit_from_env('SLEEPY_COMMENT_MINUTE_LIMIT', 3, 60))
+        self.avatar_preview_limiter = CommunityBurstLimiter(community_limit_from_env('SLEEPY_AVATAR_PREVIEW_MINUTE_LIMIT', 10, 60))
         self.community_like_limiter = CommunityBurstLimiter(community_limit_from_env('SLEEPY_LIKE_MINUTE_LIMIT', 30, 300))
         self.friend_application_limiter = CommunityBurstLimiter(community_limit_from_env('SLEEPY_FRIEND_APPLICATION_MINUTE_LIMIT', 2, 20))
         self.app = app

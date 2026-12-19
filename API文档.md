@@ -1591,7 +1591,9 @@ X-Client-ID: <browser-generated-id>
 GET /blog/community/avatar/<comment_id>
 ```
 
-头像接口只接受已公开评论 ID。默认响应为 Gravatar 兼容头像的 302 跳转；远程头像不可用时请求 `?fallback=1` 获得服务端生成的 SVG。邮箱不会出现在响应 JSON 或 URL 路径中。
+头像接口只接受已公开评论 ID。数字 QQ 邮箱重定向到 QQ 头像。其他非 QQ 邮箱优先匹配填写的 GitHub 个人主页，填写其他网站时使用本地 SVG。未填写网站时先用邮箱的 SHA-256 摘要查 Gravatar，仅在返回 404 时向 GitHub 发送完整邮箱，查找唯一且公开邮箱完全匹配的用户。以上两类远程图片由后端代理返回。失败或指定 `?fallback=1` 时返回本地 SVG。
+
+`POST /blog/community/avatar-preview` 接受 `email`、`website` 和可选布尔值 `fallback`。明确传空字符串表示未填写网站，旧客户端省略网站字段时仅返回 QQ 或本地头像。预览每 IP 每分钟默认允许 10 次，超过后返回本地头像，可通过 `SLEEPY_AVATAR_PREVIEW_MINUTE_LIMIT` 调整。
 
 ### 管理员删除评论
 

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from flask import Flask
 from sleepy_app.community.store import CommunityStore, CommunityValidationError, validate_comment_payload, CommunityBurstLimiter
@@ -127,23 +128,23 @@ class ArticleCommentsTests(unittest.TestCase):
         lines = diary_sentences(''.join(f'句子{n}。' for n in range(20)))
         self.assertEqual((len(lines), lines[0], lines[-1]), (8, '句子0。', '句子19。'))
 
-    def test_avatar_non_qq_is_local_and_qq_keeps_redirect(self):
+    @mock.patch('sleepy_app.community.avatar_response.remote_photo', return_value=None)
+    def test_article_avatar_receives_saved_website_and_qq_keeps_priority(self, remote):
         app = Flask(__name__)
         register_article_comments(app, {
             'community_store': self.community,
-            'community_qq_number': lambda email: '12345678' if email.endswith('@qq.com') else None,
-            'community_avatar_svg': lambda email: '<svg xmlns="http://www.w3.org/2000/svg"/>',
-            'community_qq_avatar_url': lambda qq: 'https://q1.qlogo.cn/' + qq,
         })
         app.extensions['article_comments'].manifest_path = self.manifest
         client = app.test_client()
-        ident = self.create()
+        ident = self.create(website='https://github.com/octocat')
         response = client.get(f'/blog/community/articles/a_one/avatar/{ident}')
+        remote.assert_called_once_with(self.payload['email'], 'https://github.com/octocat')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, 'image/svg+xml')
         ident = self.create(email='12345678@qq.com')
         self.assertEqual(client.get(f'/blog/community/articles/a_one/avatar/{ident}').status_code, 302)
         self.assertEqual(client.get(f'/blog/community/articles/a_one/avatar/{ident}?fallback=1').mimetype, 'image/svg+xml')
+        self.assertEqual(remote.call_count, 1)
 
     def test_public_totals_batch_includes_replies_and_excludes_moderated(self):
         self.article['slug'] = 'nested/post'

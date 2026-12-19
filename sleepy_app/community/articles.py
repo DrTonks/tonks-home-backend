@@ -14,7 +14,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 import threading
 
-from flask import request, jsonify, Response, redirect
+from flask import request, jsonify
+from sleepy_app.community.avatar_response import avatar_response
 from sleepy_app.community.store import (CommunityValidationError, CommunityRateLimitExceeded,
                        validate_comment_payload, community_limit_from_env)
 
@@ -425,15 +426,8 @@ def register_article_comments(app, services):
             return '', 404
         store.initialize()
         with store.community._connect() as db:
-            row = db.execute("SELECT email FROM article_comments WHERE id=? AND article_id=? AND status='published'", (ident, article_id)).fetchone()
+            row = db.execute("SELECT email,website FROM article_comments WHERE id=? AND article_id=? AND status='published'", (ident, article_id)).fetchone()
         if not row:
             return '', 404
-        email = row['email']
-        qq = services['community_qq_number'](email)
-        if request.args.get('fallback') or not qq:
-            response = Response(services['community_avatar_svg'](email), mimetype='image/svg+xml')
-            response.headers['Content-Security-Policy'] = "default-src 'none'"
-        else:
-            response = redirect(services['community_qq_avatar_url'](qq))
-        response.headers['Cache-Control'] = 'public, max-age=3600'
-        return response
+        resolve = services.get('article_avatar_response', avatar_response)
+        return resolve(dict(row), bool(request.args.get('fallback')))
