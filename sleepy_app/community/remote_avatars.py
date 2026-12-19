@@ -13,6 +13,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from sleepy_app.community.avatars import community_gravatar_url
 
 _LOGIN = re.compile(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?')
+_REPO = re.compile(r'[a-zA-Z0-9_.-]{1,100}')
+# These GitHub routes look like /owner/repo but do not identify an owner.
+_SITE_ROUTES = frozenset({
+    'about', 'apps', 'collections', 'contact', 'enterprises', 'events', 'explore', 'features',
+    'issues', 'login', 'marketplace', 'notifications', 'orgs', 'organizations', 'pricing', 'pulls',
+    'search', 'security', 'settings', 'sponsors', 'topics', 'trending', 'users',
+})
 _IMAGE_LIMIT = 128 * 1024
 _ALLOWED_HOSTS = {'gravatar.com', 'api.github.com', 'avatars.githubusercontent.com'}
 _CACHE = OrderedDict()
@@ -32,9 +39,15 @@ def github_login(website):
         url = urlsplit(website)
         if url.scheme not in ('https', 'http') or url.netloc.lower() not in ('github.com', 'www.github.com'):
             return None
-        login = url.path.removeprefix('/').removesuffix('/')
-        if _LOGIN.fullmatch(login) and '--' not in login:
-            return login.lower()
+        # Resolve the account in a profile or repository URL, never a contributor.
+        parts = url.path.removeprefix('/').removesuffix('/').split('/')
+        login = parts[0].lower()
+        if not _LOGIN.fullmatch(login) or '--' in login or login in _SITE_ROUTES:
+            return None
+        if len(parts) == 1:
+            return login
+        if len(parts) == 2 and _REPO.fullmatch(parts[1]) and parts[1] not in ('.', '..'):
+            return login
     except ValueError:
         pass
     return None

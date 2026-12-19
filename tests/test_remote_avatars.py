@@ -29,14 +29,24 @@ class AvatarLookupTests(unittest.TestCase):
         self.assertTrue(preview_url(EMAIL, '', True).startswith('data:image/svg+xml,'))
         self.get.assert_not_called()
 
-    def test_only_github_profile_urls(self):
+    def test_rejects_unrelated_and_malformed_github_urls(self):
         for url in ('https://example.org', 'https://github.com.invalid/abc', 'https://github.com@fake.com/foo',
-                    'https://github.com/org/repo', 'https://github.com/', 'https://github.com/%2e%2e'):
+                    'https://github.com/topics/python', 'https://github.com/orgs/Octocat',
+                    'https://github.com/', 'https://github.com/%2e%2e', 'https://github.com/octocat/..',
+                    'https://github.com/Octocat//repo', 'https://github.com/Octocat/repo%2Fname'):
             self.assertTrue(preview_url(EMAIL, url).startswith('data:image/svg+xml,'))
         self.get.assert_not_called()
         self.get.side_effect = [PROFILE, PHOTO]
         self.assertTrue(preview_url('other@example.com', 'https://www.GitHub.com/Octocat/?tab=repositories')
                         .startswith('data:image/png;base64,'))
+        self.assertEqual([call.args[0] for call in self.get.call_args_list],
+                         ['https://api.github.com/users/octocat', 'https://avatars.githubusercontent.com/u/583231?s=96'])
+
+    def test_github_repo_and_profile_use_same_owner_and_cache_without_email_search(self):
+        self.get.side_effect = [PROFILE, PHOTO]
+        for path in ('Octocat/xinxian-fpga-guitar', 'octocat/Hello-World.git/', 'Octocat?tab=repositories'):
+            photo = preview_url(EMAIL, 'https://github.com/' + path)
+            self.assertTrue(photo.startswith('data:image/png;base64,'))
         self.assertEqual([call.args[0] for call in self.get.call_args_list],
                          ['https://api.github.com/users/octocat', 'https://avatars.githubusercontent.com/u/583231?s=96'])
 
