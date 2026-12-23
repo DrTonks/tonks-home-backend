@@ -50,6 +50,25 @@ class ReactionTests(unittest.TestCase):
         self.assertNotIn('emoji_id', events[-1])
         self.assertIn('可靠资料', events[-1]['reply'])
 
+    def test_nichika_uses_her_own_persona_and_skips_unrelated_emoji(self):
+        for stream in (False, True):
+            app = Flask(__name__)
+            app.register_blueprint(create_pet_ai_blueprint())
+            provider = FakeProvider([{'content': '{"reply":"七草日花：这下可放心了。","emoji_id":"quiet_happy"}'}])
+            app.extensions['pet_ai_service'] = PetAIService(config(), provider=provider)
+            response = app.test_client().post('/pet/reply',
+                json={'pet_id': 'nichika', 'question_id': 'q_mood', 'answer': '开心'},
+                headers={'Accept': 'text/event-stream' if stream else 'application/json'})
+            self.assertEqual(response.status_code, 200)
+            if stream:
+                result = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')][-1]
+            else:
+                result = response.json
+            self.assertEqual(result['reply'], '这下可放心了。')
+            self.assertNotIn('emoji_id', result)
+            self.assertEqual(len(provider.calls), 1)
+            self.assertIn('# 七草日花', provider.calls[0]['messages'][0]['content'])
+
     def test_normal_json_and_sse_routes_keep_reply_and_optional_id(self):
         for stream in [False, True]:
             app = Flask(__name__)

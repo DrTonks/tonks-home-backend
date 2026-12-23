@@ -27,8 +27,16 @@ class RoundsTests(unittest.TestCase):
         events = list(PetAIService(config(), provider=provider, search=search).events(req or request()))
         return provider, search, events
 
-    def test_all_input_questions_and_both_pets_have_tool_but_no_forced_search(self):
-        for pet in ('static', 'live2d'):
+    def test_nichika_search_fallback_stays_in_character(self):
+        provider, search, events = self.run_reply(
+            [call('测试回答 歌曲'), {'content': '无法确认作品资料。'}],
+            search=FakeSearch(error=True), req=request('q_recent_music', 'nichika'))
+        self.assertEqual(len(search.queries), 1)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertIn('装懂', events[-1]['reply'])
+
+    def test_all_input_questions_and_all_pets_have_tool_but_no_forced_search(self):
+        for pet in ('static', 'live2d', 'nichika'):
             for question in load_questions():
                 provider, search, events = self.run_reply([{'content': '记下来了。'}], req=request(question, pet))
                 self.assertIsNotNone(provider.calls[0]['tools'])

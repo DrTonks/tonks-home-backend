@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 
 from sleepy_app.app import create_app
 
-LINES = {'static': '它把思念藏进了旋律里。', 'live2d': '这段旋律听起来很适合哼唱呢！'}
+LINES = {'static': '它把思念藏进了旋律里。', 'live2d': '这段旋律听起来很适合哼唱呢！',
+         'nichika': '这段旋律有点难唱，反倒让人想试试。'}
 
 
 class IdleTests(unittest.TestCase):
@@ -55,7 +56,42 @@ class IdleTests(unittest.TestCase):
         self.day.return_value = '2026-12-13'
         self.assertEqual(self.index(), {'day': '2026-12-13', 'diary': False, 'topics': []})
 
-    def test_one_search_two_voices_and_deletion(self):
+    def test_existing_pair_does_not_trigger_an_extra_search_or_chat(self):
+        self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        self.assertEqual(self.client.post(path).status_code, 200)
+        previous = {k: LINES[k] for k in ('static', 'live2d')}
+        with self.store._connect() as db:
+            db.execute('UPDATE pet_idle_cache SET lines=?', (json.dumps(previous),))
+        self.assertEqual(self.client.post(path).json['lines'], previous)
+        self.ai.search.search.assert_called_once()
+        self.ai.provider.chat.assert_called_once()
+
+    def test_missing_unsafe_or_duplicate_third_voice_keeps_and_caches_pair(self):
+        pair = {k: LINES[k] for k in ('static', 'live2d')}
+        cases = [{}, {'nichika': []}, {'nichika': '<script>'}, {'nichika': '账号请私信我。'},
+                 {'nichika': LINES['static']}, {'nichika': '七草日花：' + LINES['live2d']}]
+        for i, extra in enumerate(cases, 1):
+            with self.subTest(extra=extra):
+                row = self.add(title=f'示例曲目{i}')
+                path = '/pet/idle/' + self.index()['topics'][0]
+                self.ai.provider.chat.return_value = {'content': json.dumps({**pair, **extra})}
+                for _ in range(2):
+                    self.assertEqual(self.client.post(path).json['lines'], pair)
+                self.assertEqual(self.ai.provider.chat.call_count, i)
+                self.assertEqual(self.ai.search.search.call_count, i)
+                self.store.delete(row['id'])
+
+    def test_invalid_original_voice_still_fails_and_backs_off(self):
+        self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        self.ai.provider.chat.return_value = {'content': json.dumps({**LINES, 'static': '<script>'})}
+        self.assertEqual(self.client.post(path).status_code, 204)
+        self.assertEqual(self.client.post(path).status_code, 204)
+        self.ai.provider.chat.assert_called_once()
+        self.ai.search.search.assert_called_once()
+
+    def test_one_search_three_voices_and_deletion(self):
         row = self.add()
         path = '/pet/idle/' + self.index()['topics'][0]
         self.assertEqual(self.client.post('/pet/idle/' + 'f' * 24).status_code, 404)

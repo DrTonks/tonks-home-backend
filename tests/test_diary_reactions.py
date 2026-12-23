@@ -9,7 +9,8 @@ from sleepy_app.app import create_app
 from sleepy_app.personal import diary
 from pet_ai.rate_limit import RateLimitExceeded
 
-LINES = {'static': '那段留白，倒是很有意思。', 'live2d': '今天的结尾有点可爱哦！'}
+LINES = {'static': '那段留白，倒是很有意思。', 'live2d': '今天的结尾有点可爱哦！',
+         'nichika': '嘴上说着还好，写到结尾却藏不住开心呢。'}
 DAY = '2026-12-12'
 
 
@@ -69,6 +70,35 @@ class DiaryReactionTests(unittest.TestCase):
         self.today.return_value = '2026-12-13'
         self.assertEqual(self.ask().status_code, 200)
         self.assertEqual(self.ai.provider.chat.call_count, 3)
+
+    def test_existing_pair_expires_normally_without_extra_generation(self):
+        self.assertEqual(self.ask().status_code, 200)
+        previous = {k: LINES[k] for k in ('static', 'live2d')}
+        with diary.connect_diary(self.runtime) as db:
+            db.execute('UPDATE diary_reactions SET lines=?', (json.dumps(previous),))
+        self.assertEqual(self.ask().json['lines'], previous)
+        self.ai.provider.chat.assert_called_once()
+
+    def test_missing_unsafe_or_duplicate_third_voice_keeps_and_caches_pair(self):
+        pair = {k: LINES[k] for k in ('static', 'live2d')}
+        cases = [{}, {'nichika': None}, {'nichika': '联系方式请找我。'},
+                 {'nichika': '对方说了 1 2 3 4 5 6。'}, {'nichika': '日花：' + LINES['static']},
+                 {'nichika': LINES['live2d']}]
+        for i, extra in enumerate(cases, 1):
+            with self.subTest(extra=extra):
+                day = f'2026-12-{i:02d}'
+                self.save(day, '看了电影《示例》。')
+                self.ai.provider.chat.return_value = {'content': json.dumps({**pair, **extra})}
+                for _ in range(2):
+                    self.assertEqual(self.ask(day).json, {'lines': pair})
+                self.assertEqual(self.ai.provider.chat.call_count, i)
+                self.assertEqual(self.ai.search.search.call_count, i)
+
+    def test_duplicate_original_voices_still_fail_and_back_off(self):
+        self.ai.provider.chat.return_value = {'content': json.dumps({**LINES, 'live2d': LINES['static']})}
+        self.assertEqual(self.ask().status_code, 204)
+        self.assertEqual(self.ask().status_code, 204)
+        self.ai.provider.chat.assert_called_once()
 
     def test_pending_generation_and_stale_write(self):
         def delayed(*args, **kwargs):

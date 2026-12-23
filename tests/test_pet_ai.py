@@ -317,8 +317,8 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(provider.calls[0]["tools"])
         self.assertIn("本轮没有可用的联网搜索工具", provider.calls[0]["messages"][0]["content"])
 
-    def test_available_search_is_explicit_in_prompt_for_both_pets(self):
-        for pet in ("static", "live2d"):
+    def test_available_search_is_explicit_in_prompt_for_all_pets(self):
+        for pet in ("static", "live2d", "nichika"):
             provider = FakeProvider([{"content": "收到啦。"}])
             service = PetAIService(config(), provider=provider, search=FakeSearch())
             req = validate_payload({"pet_id": pet, "question_id": "q_recent_game", "answer": "游戏"})

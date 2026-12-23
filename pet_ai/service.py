@@ -67,7 +67,7 @@ def _message_content(message: dict[str, Any]) -> str:
 
 def sanitize_reply(value: str, maximum: int = 160) -> str:
     value = value.strip().strip("`\"'“”‘’")
-    value = re.sub(r"^(普瑞赛斯|U酱|桌宠)\s*[：:]\s*", "", value)
+    value = re.sub(r"^(普瑞赛斯|U酱|七草日花|日花|桌宠)\s*[：:]\s*", "", value)
     value = re.sub(r"\s+", " ", value)
     value = re.sub(
         r"(?:如果你愿意|如果你想|要是你愿意|还想聊什么|可以继续告诉我)[^。！？!?]*[。！？!?]?",
@@ -208,11 +208,11 @@ class PetAIService:
         if search_attempted and not search_had_results and self._needs_search(reply):
             emoji_id = None
             title = request.answer.strip()[:60]
-            reply = (
-                f"我暂时没查到《{title}》的可靠资料……先不凭名字妄加判断。"
-                if request.pet_id == "static"
-                else f"这次没查到《{title}》的可靠资料，先不乱猜啦。"
-            )
+            reply = {
+                "static": f"我暂时没查到《{title}》的可靠资料……先不凭名字妄加判断。",
+                "live2d": f"这次没查到《{title}》的可靠资料，先不乱猜啦。",
+                "nichika": f"《{title}》啊……还没查到可靠资料。我可不想在你面前装懂。",
+            }[request.pet_id]
             if request.question_id not in SEARCH_QUERY_SUFFIXES:
                 reply = "这次没有查到足够可靠的资料，我先不乱下结论。"
         if not reply:

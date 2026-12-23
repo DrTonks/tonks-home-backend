@@ -11,7 +11,7 @@ from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-ALLOWED_PETS = {"static", "live2d"}
+ALLOWED_PETS = ("static", "live2d", "nichika")
 
 
 class PetAIRequestError(ValueError):
