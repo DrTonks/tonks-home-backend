@@ -142,7 +142,9 @@ python -m unittest discover -s tests -v
 `start_server.bat` 会顺序执行两件事：
 
 1. `upload_agent_stats.py`：扫描本机 Claude Code 和 Codex 会话，上传合并后的活动量。
-2. `report_app.py`：持续上报锁屏状态和当前前台应用。
+2. `report_app.py` 每 5 秒检查当前会话的空闲时长和前台应用。应用或锁屏状态变化时上报，保持同一应用时每 120 秒续报。连续 10 分钟无输入时上报一次“关机中”，恢复操作后重新上报，即使应用未变。看视频、阅读时若全程无输入也会按空闲处理。
+
+空闲时长在本机用 Windows GetLastInputInfo 计算，不上传按键、鼠标坐标或空闲时长。读取失败时停止续报，由服务端超时兜底。修改时间阈值请查看 `clients/status_heartbeat.py`，心跳周期须小于服务端 600 秒超时。更新客户端后需重新启动本机上报脚本，云端部署不会更新已有进程。
 
 仓库中的 `前台应用状态.macro` 是对应的 MacroDroid 示例；导入前请把其中的示例 URL 和密钥替换为自己的值。
 

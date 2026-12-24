@@ -10,6 +10,11 @@ import atexit
 import sys
 import os
 
+if __package__:
+    from .status_heartbeat import OFFLINE, Reporter, idle_seconds
+else:  # Also support running clients/report_app.py directly.
+    from status_heartbeat import OFFLINE, Reporter, idle_seconds
+
 user32 = ctypes.windll.User32
 
 APP_MAP = {
@@ -73,8 +78,8 @@ def is_locked():
 
 
 def get_active_window_process_name_by_hwnd(hwnd):
-    _, pid = win32process.GetWindowThreadProcessId(hwnd)
     try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
         process = psutil.Process(pid)
         return process.name()
     except Exception:
@@ -90,15 +95,21 @@ def send_report(status, app_name):
         "timestamp": timestamp
     }
     try:
-        requests.get(SERVER_URL, params=params)
-        print(f"已上报：{app_name}")
-    except Exception as e:
-        print("上报失败：", e)
+        response = requests.get(SERVER_URL, params=params, timeout=(3, 5))
+        response.raise_for_status()
+        if response.json().get("success") is True:
+            print(f"已上报：{app_name}")
+            return True
+        print("上报未成功，下次轮询重试")
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        # 请求 URL 含密钥，日志只记录错误类型。
+        print("上报失败：", type(exc).__name__)
+    return False
 
 
 def report_shutting_down():
     """程序退出时上报关机状态"""
-    send_report(1, "关机中")
+    send_report(*OFFLINE)
 
 
 # 只注册 atexit（SIGINT/SIGTERM 触发 sys.exit 时会自动调用 atexit）
@@ -110,21 +121,17 @@ def handle_exit(signum=None, frame=None):
 signal.signal(signal.SIGINT, handle_exit)
 signal.signal(signal.SIGTERM, handle_exit)
 
-last_report = None
+
+
+def foreground_status():
+    if is_locked():
+        return 1, "锁屏"
+    hwnd = win32gui.GetForegroundWindow()
+    app_name = get_active_window_process_name_by_hwnd(hwnd)
+    return 0, APP_MAP.get(app_name, "未登记应用")
+
+
+reporter = Reporter(send_report)
 while True:
-    locked = is_locked()
-    if locked:
-        status = 1
-        show_name = "锁屏"
-    else:
-        hwnd = win32gui.GetForegroundWindow()
-        app_name = get_active_window_process_name_by_hwnd(hwnd)
-        status = 0
-        show_name = APP_MAP.get(app_name, "未登记应用")
-
-    report_info = (status, show_name)
-    if report_info != last_report:
-        send_report(status, show_name)
-        last_report = report_info
-
+    reporter.poll(time.monotonic(), idle_seconds(), foreground_status)
     time.sleep(5)

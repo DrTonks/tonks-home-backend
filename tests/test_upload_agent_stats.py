@@ -41,8 +41,7 @@ class AgentActivityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        # macOS exposes /var through /private/var; discovery returns real paths.
-        self.root = Path(self.tmp.name).resolve()
+        self.root = Path(self.tmp.name).resolve()  # Match real paths returned by discovery on macOS.
 
     def log(self, name, entries):
         path = self.root / name

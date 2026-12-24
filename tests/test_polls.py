@@ -74,6 +74,29 @@ class PollTests(unittest.TestCase):
         with self.community._connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM article_poll_definitions').fetchone()[0], 2)
 
+    def test_editorial_changes_preserve_votes_and_rollback(self):
+        self.state(option='a')
+        newer = {**self.poll, 'version': 'd'*64, 'title': 'Reworded title', 'explanation': 'Revised explanation'}
+        self.store.sync(dict(schema=1, polls=[newer]))
+        self.assertEqual(self.state()['explanation'], 'Private explanation')
+        self.publish([newer])
+        result = self.state(option='b', version=newer['version'])
+        self.assertEqual(result['choice'], 'a')
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['explanation'], 'Revised explanation')
+        self.assertNotIn('answer', self.state(owner='bob', version=newer['version']))
+        self.publish([self.poll])
+        self.assertEqual(self.state()['explanation'], 'Private explanation')
+        self.assertEqual(self.state()['total'], 1)
+
+    def test_conflict_reports_only_id_and_fields(self):
+        changed = {**self.poll, 'version': 'e'*64, 'answer': None, 'options': [dict(id='a', label='Secret new text'), dict(id='b', label='Two')]}
+        with self.assertRaises(ValueError) as caught:
+            self.store.sync(dict(schema=1, polls=[changed]))
+        self.assertEqual(caught.exception.poll_id, 'quiz-1')
+        self.assertEqual(caught.exception.fields, ['options', 'answer'])
+        self.assertNotIn('Secret new text', str(caught.exception))
+
     def test_new_version_is_inactive_until_publication_and_rollback_preserves_votes(self):
         self.state(option='a')
         newer = {**self.poll, 'version': 'b'*64, 'options': list(reversed(self.poll['options']))}
