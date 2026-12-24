@@ -1,5 +1,5 @@
 [Unit]
-Description=Tonks administrator chat and voice
+Description=Tonks text chat and administrator voice
 After=network-online.target
 
 [Service]

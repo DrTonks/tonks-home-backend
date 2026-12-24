@@ -105,13 +105,13 @@ def _user_message(text: str) -> str:
     return f"<user_data>{encoded}</user_data>"
 
 
-async def _stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
+async def _stream(messages: list[dict[str, str]], *, max_tokens: int = 320) -> AsyncIterator[str]:
     config = PetAIConfig.from_env()
     if not config.available or not config.endpoint.startswith("https://"):
         raise ProviderError("not_configured")
     payload = {
         "model": config.model, "messages": messages, "stream": True,
-        "max_tokens": min(320, config.max_output_tokens),
+        "max_tokens": min(max_tokens, config.max_output_tokens),
     }
     if config.official_endpoint:
         # Thinking is enabled by default upstream. Never read reasoning as dialogue.
@@ -174,7 +174,8 @@ class _Turn:
 class Dialogue:
     """Use one instance per conversation. The caller owns timeouts, billing and access checks."""
 
-    def __init__(self, character: str = "nichika"):
+    def __init__(self, character: str = "nichika", *, guest: bool = False):
+        self._guest = guest
         self.character = CHARACTERS[character]
         self.speech_rules: dict | str | None = None
         self._turns: deque[_Turn] = deque(maxlen=MAX_TURNS)
@@ -226,7 +227,8 @@ class Dialogue:
         try:
             # Stream only the spoken first line. Later lines contain the subtitle and pose.
             raw = ""
-            async with aclosing(_stream(messages)) as stream:
+            source = _stream(messages, max_tokens=160) if self._guest else _stream(messages)
+            async with aclosing(source) as stream:
                 async for delta in stream:
                     if turn.interrupted:
                         return

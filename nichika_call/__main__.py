@@ -1,4 +1,4 @@
-"""Administrator-only dialogue service, separate from the production WSGI/Waitress process."""
+"""Dialogue service, separate from the production WSGI/Waitress process."""
 import asyncio
 from collections import deque
 from contextlib import aclosing, suppress
@@ -16,6 +16,7 @@ from aiohttp import web, WSMsgType
 from dotenv import load_dotenv
 
 from . import duplex
+from .guest import GuestChat
 from .balances import get_balances
 from .engine import CHARACTERS, Dialogue, OCCASIONS, configured, ProviderError
 
@@ -153,7 +154,8 @@ def create_app(filename=None):
                                  headers={'Cache-Control': 'no-store'})
 
     async def authenticate(ws, mode):
-        first = await ws.receive_json(timeout=6)
+        async with asyncio.timeout(6):
+            first = await ws.receive_json()
         if not isinstance(first, dict):
             raise duplex.EndCall('管理员许可失效，请重新打开')
         token, occasion = first.get('ticket'), first.get('occasion', 'outgoing')
@@ -188,7 +190,8 @@ def create_app(filename=None):
         dialogue = Dialogue(character)
         await ws.send_json({'type': 'ready'})
         while True:
-            packet = await ws.receive(timeout=900)
+            async with asyncio.timeout(900):
+                packet = await ws.receive()
             if packet.type != WSMsgType.TEXT:
                 return
             body = json.loads(packet.data)
@@ -243,6 +246,9 @@ def create_app(filename=None):
     async def cleanup(_):
         quota.db.close()
 
+    guest = GuestChat(quota.db, local_origin, os.environ)
+    app.router.add_post('/api/nichika/guest-access', guest.access)
+    app.router.add_get('/api/nichika/guest-chat', guest.channel)
     app.router.add_get('/health', health)
     app.router.add_post('/api/nichika/balances', balances)
     app.router.add_post('/api/nichika/access', access)
