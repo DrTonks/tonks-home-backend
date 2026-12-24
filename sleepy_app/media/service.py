@@ -183,6 +183,10 @@ class MediaService:
         if 'file' not in request.files:
             return self.runtime.common_security.reterr(code='bad request', message='no file in request')
 
+        ai_flag = request.form.get('isAiCover', 'false')
+        if ai_flag not in ('true', 'false'):
+            return self.runtime.common_security.reterr(code='bad request', message='invalid isAiCover')
+
         file = request.files['file']
         if file.filename == '' or file.filename is None:
             return self.runtime.common_security.reterr(code='bad request', message='empty filename')
@@ -233,7 +237,8 @@ class MediaService:
             new_entry = {
                 'filename': save_name,
                 'title': title,
-                'artist': artist
+                'artist': artist,
+                'isAiCover': ai_flag == 'true',
             }
             if cover_name:
                 new_entry['cover'] = cover_name
@@ -259,6 +264,7 @@ class MediaService:
                 'filename': save_name,
                 'title': title,
                 'artist': artist,
+                'isAiCover': new_entry['isAiCover'],
                 'hasLyrics': has_lyrics,
                 'hasLipSync': False,
                 'lipSyncVersion': None,

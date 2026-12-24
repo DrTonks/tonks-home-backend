@@ -45,6 +45,21 @@ class MusicLipSyncTests(unittest.TestCase):
         self.cache.wake.clear()
         return result["file"]["filename"]
 
+    def test_upload_ai_cover_metadata(self):
+        for fields, expected in [({}, False), ({"isAiCover": "true"}, True), ({"isAiCover": "false"}, False)]:
+            data = {"file": (io.BytesIO(b"source"), "song.mp3"), "artist": "七草日花", **fields}
+            result = self.client.post("/music/upload?secret=music-test", data=data).get_json()
+            self.assertIs(result["file"]["isAiCover"], expected)
+        songs = self.client.get("/music/list").get_json()["music"]
+        self.assertEqual([song["isAiCover"] for song in songs], [False, True, False])
+        self.assertTrue(all(song["artist"] == "七草日花" for song in songs))
+
+    def test_invalid_ai_cover_flag_is_rejected_before_saving(self):
+        data = {"file": (io.BytesIO(b"source"), "song.mp3"), "isAiCover": "unknown"}
+        self.client.post("/music/upload?secret=music-test", data=data)
+        self.assertEqual(self.client.get("/music/list").get_json()["music"], [])
+        self.assertFalse(self.cache.wake.is_set())
+
     def test_decoder_uses_bounded_arenas_without_modifying_server_environment(self):
         with patch.dict(os.environ, MALLOC_ARENA_MAX="4"), patch.object(subprocess, "Popen") as popen:
             proc = popen.return_value.__enter__.return_value
