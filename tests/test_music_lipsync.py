@@ -45,6 +45,25 @@ class MusicLipSyncTests(unittest.TestCase):
         self.cache.wake.clear()
         return result["file"]["filename"]
 
+    def test_versions_have_independent_media_and_guard_parent(self):
+        parent = self.upload()
+        def add(target, singer):
+            return self.client.post("/music/upload?secret=music-test", data={
+                "file": (io.BytesIO(b"alt"), "alt.mp3"), "title": "ignored", "artist": singer,
+                "lyrics": (io.BytesIO(b"[00:00]new"), "song.lrc"), "isAiCover": "true", "versionOf": target,
+            }).get_json()
+        child = add(parent, "Singer")["file"]
+        self.assertEqual(child["versionOf"], parent)
+        for target, artist in [(parent, "singer"), (child["filename"], "other"), ("missing", "X"), (parent, "")]:
+            self.assertFalse(add(target, artist).get("success"))
+        self.client.post("/music/delete?secret=music-test", json={"filename": parent})
+        a, b = self.client.get("/music/list").get_json()["music"]
+        self.assertEqual(a["title"], b["title"])
+        self.assertFalse(a["hasLyrics"])
+        self.assertTrue(b["hasLyrics"] and b["isAiCover"])
+        self.delete(child["filename"])
+        self.delete(parent)
+
     def test_upload_ai_cover_metadata(self):
         for fields, expected in [({}, False), ({"isAiCover": "true"}, True), ({"isAiCover": "false"}, False)]:
             data = {"file": (io.BytesIO(b"source"), "song.mp3"), "artist": "七草日花", **fields}

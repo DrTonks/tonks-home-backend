@@ -183,6 +183,12 @@ class MediaService:
         if 'file' not in request.files:
             return self.runtime.common_security.reterr(code='bad request', message='no file in request')
 
+        parent = request.form.get('versionOf', '').strip()
+        if parent and not request.form.get('artist', '').strip():
+            return self.runtime.common_security.reterr(code='bad request', message='artist is required for a version')
+        # This synchronized recording ships in the frontend, outside music_files.
+        if parent == 'ECLIPSE_4a41e344.mp3' and request.form.get('artist', '').strip() == '七草日花':
+            return self.runtime.common_security.reterr(code='bad request', message='duplicate bundled singer')
         ai_flag = request.form.get('isAiCover', 'false')
         if ai_flag not in ('true', 'false'):
             return self.runtime.common_security.reterr(code='bad request', message='invalid isAiCover')
@@ -234,12 +240,24 @@ class MediaService:
         with self.runtime.write_lock:
             self.runtime.d.load()
             music_files = self.runtime.d.data.get('music_files', [])
+            if parent:
+                original = next((m for m in music_files if m['filename'] == parent and not m.get('versionOf')), None)
+                duplicate = any((m['filename'] == parent or m.get('versionOf') == parent)
+                                and m.get('artist', '').strip().casefold() == artist.casefold() for m in music_files)
+                if not original or duplicate:
+                    os.remove(os.path.join(self.runtime.MUSIC_DIR, save_name))
+                    if cover_name:
+                        self.remove_music_cover_files(save_name)
+                    return self.runtime.common_security.reterr(code='bad request', message='invalid parent or duplicate singer')
+                title = original['title']
             new_entry = {
                 'filename': save_name,
                 'title': title,
                 'artist': artist,
                 'isAiCover': ai_flag == 'true',
             }
+            if parent:
+                new_entry['versionOf'] = parent
             if cover_name:
                 new_entry['cover'] = cover_name
             music_files.append(new_entry)
@@ -265,6 +283,7 @@ class MediaService:
                 'title': title,
                 'artist': artist,
                 'isAiCover': new_entry['isAiCover'],
+                'versionOf': parent or None,
                 'hasLyrics': has_lyrics,
                 'hasLipSync': False,
                 'lipSyncVersion': None,
@@ -306,6 +325,8 @@ class MediaService:
         with self.runtime.write_lock:
             self.runtime.d.load()
             music_files = self.runtime.d.data.get('music_files', [])
+            if any(m.get('versionOf') == safe_name for m in music_files):
+                return self.runtime.common_security.reterr(code='bad request', message='remove alternate versions first')
             new_list = [m for m in music_files if m.get('filename') != safe_name]
 
             if len(new_list) == len(music_files):
