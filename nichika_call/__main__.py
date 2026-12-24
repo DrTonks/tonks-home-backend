@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 
 from . import duplex
 from .balances import get_balances
-from .engine import Dialogue, OCCASIONS, configured, ProviderError
+from .engine import CHARACTERS, Dialogue, OCCASIONS, configured, ProviderError
 
 MAX_CALL = 300
 DAILY_SECONDS = 1200
@@ -129,7 +129,8 @@ def create_app(filename=None):
     async def access(request):
         require_admin(request)
         mode = request.query.get('mode', 'phone')
-        if mode not in ('phone', 'chat'):
+        character = request.query.get('character', 'nichika')
+        if mode not in ('phone', 'chat') or character not in CHARACTERS:
             raise web.HTTPBadRequest()
         if not configured() or (mode == 'phone' and not read_key()):
             raise web.HTTPServiceUnavailable()
@@ -141,27 +142,31 @@ def create_app(filename=None):
             if os.environ.get('NICHIKA_PUBLIC_ORIGIN') and not await voice_available():
                 raise web.HTTPBadGateway()
         now = time.monotonic()
-        for key, (expiry, _) in list(tickets.items()):
+        for key, (expiry, _, _) in list(tickets.items()):
             if expiry <= now:
                 del tickets[key]
         if len(tickets) >= 10:
             raise web.HTTPTooManyRequests()
         token = secrets.token_urlsafe(32)
-        tickets[token] = (now + 45, mode)
-        return web.json_response({'ticket': token, 'seconds': MAX_CALL}, headers={'Cache-Control': 'no-store'})
+        tickets[token] = (now + 45, mode, character)
+        return web.json_response({'ticket': token, 'seconds': MAX_CALL, 'character': character},
+                                 headers={'Cache-Control': 'no-store'})
 
     async def authenticate(ws, mode):
         first = await ws.receive_json(timeout=6)
         if not isinstance(first, dict):
             raise duplex.EndCall('管理员许可失效，请重新打开')
         token, occasion = first.get('ticket'), first.get('occasion', 'outgoing')
-        expiry, purpose = tickets.pop(token, (0, None)) if isinstance(token, str) else (0, None)
-        if (purpose != mode or expiry <= time.monotonic()
+        ticket = tickets.pop(token, None) if isinstance(token, str) else None
+        if not ticket:
+            raise duplex.EndCall('管理员许可失效，请重新打开')
+        expiry, purpose, character = ticket
+        if (purpose != mode or expiry <= time.monotonic() or first.keys() - {'ticket', 'occasion'}
                 or not isinstance(occasion, str) or occasion not in OCCASIONS):
             raise duplex.EndCall('管理员许可失效，请重新打开')
-        return occasion
+        return occasion, character
 
-    async def phone(ws, occasion):
+    async def phone(ws, occasion, character):
         if call_lock.locked():
             raise duplex.EndCall('电话占线，请稍后再试')
         async with call_lock:
@@ -171,16 +176,16 @@ def create_app(filename=None):
             start = time.monotonic()
             try:
                 async with asyncio.timeout(MAX_CALL):
-                    await duplex.converse(ws, read_key(), occasion)
+                    await duplex.converse(ws, read_key(), occasion, character)
             except TimeoutError:
                 raise duplex.EndCall('通话已到时或连接超时')
             finally:
                 quota.settle(day, int(time.monotonic() - start) + 1)
 
-    async def chat(ws):
+    async def chat(ws, character):
         if not configured():
             raise duplex.EndCall('还没有配置对话服务')
-        dialogue = Dialogue()
+        dialogue = Dialogue(character)
         await ws.send_json({'type': 'ready'})
         while True:
             packet = await ws.receive(timeout=900)
@@ -215,11 +220,11 @@ def create_app(filename=None):
             await ws.prepare(request)
             try:
                 mode = request.match_info['mode']
-                occasion = await authenticate(ws, mode)
+                occasion, character = await authenticate(ws, mode)
                 if mode == 'phone':
-                    await phone(ws, occasion)
+                    await phone(ws, occasion, character)
                 else:
-                    await chat(ws)
+                    await chat(ws, character)
             except duplex.EndCall as exc:
                 await ws.send_json({'type': 'end', 'message': str(exc)})
             except TimeoutError:

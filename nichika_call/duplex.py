@@ -12,8 +12,6 @@ import msgpack
 from .engine import Dialogue
 
 URL = 'wss://api.fish.audio/v1/duplex/converse'
-# Reference from the same local characters.toml used to render the 13 welcome clips.
-VOICE = 'b3757a5a71ba4078be1e25b446190975'
 SAMPLE_RATE = 16000
 FRAME = 1280  # 40 ms, mono PCM16
 
@@ -81,7 +79,7 @@ async def reachable():
         return False
 
 
-async def converse(browser, key, occasion):
+async def converse(browser, key, occasion, character='nichika'):
     source = _BrowserInput(browser)
 
     async def dial():
@@ -98,15 +96,16 @@ async def converse(browser, key, occasion):
                 # in the same event-loop turn. Drain the latter before session.start.
                 await asyncio.sleep(0)
                 if not source.closed:
-                    await bridge(source, fish, occasion)
+                    await bridge(source, fish, occasion, character)
 
     # A browser can close during DNS/TLS, before session.started, or mid-reply.
     await _until_first(source.listen(), dial())
 
 
-async def bridge(source, fish, occasion):
+async def bridge(source, fish, occasion, character):
     browser = source.browser
-    dialogue = Dialogue()
+    dialogue = Dialogue(character)
+    role = dialogue.character
     turn = 0
     reply = None
     active_id = ''
@@ -125,7 +124,7 @@ async def bridge(source, fish, occasion):
         return data
 
     await send(type='session.start', language='ja',
-               voice={'reference_id': os.environ.get('NICHIKA_VOICE_ID') or VOICE},
+               voice={'reference_id': os.environ.get(role.voice_env, '').strip() or role.default_voice},
                audio={'encoding': 'pcm_s16le', 'sample_rate': SAMPLE_RATE, 'noise_cancellation': True},
                turns={'eager': False, 'interim': True},
                playback={'delay_ms': 240}, keyterms=['七草日花', 'Tonks', '普瑞赛斯'])
@@ -166,7 +165,7 @@ async def bridge(source, fish, occasion):
                         await send(type='reply.text', reply_id=rid, text='', last=True)
                     await browser.send_json(part)
         except (ValueError, RuntimeError, OSError, aiohttp.ClientError):
-            raise EndCall('日花没能收到回复，稍后再试') from None
+            raise EndCall('暂时没有收到回复，稍后再试') from None
 
     async def handle():
         nonlocal reply, turn, last_turn, active_id

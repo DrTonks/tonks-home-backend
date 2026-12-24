@@ -13,8 +13,11 @@ from nichika_call import __main__ as preview
 from nichika_call import duplex, engine
 
 
-def request(mode='phone', secret='admin', origin='http://localhost:5173', remote='127.0.0.1'):
-    return SimpleNamespace(host='localhost:5173', remote=remote, query={'mode': mode}, match_info={'mode': mode},
+def request(mode='phone', secret='admin', origin='http://localhost:5173', remote='127.0.0.1', character=None):
+    query = {'mode': mode}
+    if character is not None:
+        query['character'] = character
+    return SimpleNamespace(host='localhost:5173', remote=remote, query=query, match_info={'mode': mode},
                            headers={'Origin': origin, 'X-Admin-Secret': secret})
 
 
@@ -119,11 +122,12 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         routes = {route.method: route.handler for route in app.router.routes()}
         self.access, self.channel = routes['POST'], routes['GET']
 
-    async def ticket(self, mode='phone'):
-        reply = await self.access(request(mode))
+    async def ticket(self, mode='phone', character=None):
+        reply = await self.access(request(mode, character=character))
         self.assertEqual(reply.headers['Cache-Control'], 'no-store')
         data = json.loads(reply.text)
         self.assertEqual(data['seconds'], preview.MAX_CALL)
+        self.assertEqual(data['character'], character if character is not None else 'nichika')
         return data['ticket']
 
     async def rejected(self, ticket, reason, occasion='outgoing'):
@@ -137,8 +141,8 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
     def totals(self):
         return self.quota.db.execute('SELECT seconds, messages FROM usage').fetchone()
 
-    async def call(self, occasion='outgoing'):
-        self.browser.feed({'ticket': await self.ticket(), 'occasion': occasion})
+    async def call(self, occasion='outgoing', character=None):
+        self.browser.feed({'ticket': await self.ticket(character=character), 'occasion': occasion})
         self.fish.emit('session.started', audio={'output_sample_rate': 16000})
         task = asyncio.create_task(self.channel(request()))
         self.addAsyncCleanup(duplex.cancel, task)
@@ -159,6 +163,78 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.HTTPServiceUnavailable):
             await self.access(request())
         self.client.assert_not_called()
+
+    async def test_only_admin_can_choose_an_allowlisted_character(self):
+        for mode in ('chat', 'phone'):
+            for character in ('priestess', 'nichika'):
+                with self.assertRaises(web.HTTPForbidden):
+                    await self.access(request(mode, secret='', character=character))
+            for character in ('', '../static.md', 'static', 'other'):
+                with self.assertRaises(web.HTTPBadRequest):
+                    await self.access(request(mode, character=character))
+        self.assertIsNone(self.totals())
+        self.client.assert_not_called()
+
+    async def test_first_frame_cannot_replace_the_ticket_role_or_voice(self):
+        for field in ('character', 'voice', 'reference_id', 'persona'):
+            ticket = await self.ticket(character='priestess')
+            ws = Browser()
+            self.socket.return_value = ws
+            ws.feed({'ticket': ticket, field: 'nichika'})
+            await asyncio.wait_for(self.channel(request()), 2)
+            self.assertIn('许可失效', (await ws.expect('end'))['message'])
+            await self.rejected(ticket, '许可失效')
+        await self.rejected(await self.ticket('chat', 'priestess'), '许可失效')
+        self.assertIsNone(self.totals())
+        self.client.assert_not_called()
+
+    async def test_chat_persona_and_history_belong_to_the_ticket(self):
+        self.phone = False
+        for character, name, other in [('priestess', '普瑞赛斯', '七草日花'), ('nichika', '七草日花', '普瑞赛斯')]:
+            ws = Browser()
+            self.socket.return_value = ws
+            ws.feed({'ticket': await self.ticket('chat', character)})
+            ws.feed({'text': '你好', 'persona': 'not-a-persona'})
+            ws.feed(None)
+            # Neither socket query parameters nor message metadata select the role.
+            await self.channel(request('chat', character='nichika'))
+            await ws.expect('ready')
+            await ws.expect('text')
+            self.assertIn((await ws.expect('done'))['pose'], engine.POSES)
+            history = self.messages[-1]
+            self.assertEqual(len(history), 2)
+            self.assertIn(name, history[0]['content'])
+            self.assertNotIn(other, history[0]['content'])
+            self.assertIn('中文口语', history[0]['content'])
+            self.assertNotIn('not-a-persona', str(history))
+        self.assertEqual(self.totals(), (0, 2))
+        self.client.assert_not_called()
+
+    async def test_priestess_call_uses_static_persona_and_independent_community_voice(self):
+        self.env['NICHIKA_VOICE_ID'] = 'nichika-only'
+        task = await self.call('signal', 'priestess')
+        await self.browser.expect('thinking')
+        await self.browser.expect('text')
+        self.assertEqual((await self.browser.expect('done'))['translation'], '喂。')
+        self.assertEqual(self.fish.sent[0]['voice']['reference_id'], '19f22e57341749dd8927ede8f3b03766')
+        self.assertEqual(self.fish.sent[0]['language'], 'ja')
+        system = self.messages[0][0]['content']
+        self.assertIn('普瑞赛斯', system)
+        self.assertIn('日语口语', system)
+        self.assertNotIn('七草日花', system)
+        self.assertIn('未知信号', self.messages[0][-1]['content'])
+        with self.assertRaises(web.HTTPConflict):
+            await self.ticket(character='nichika')
+        self.browser.feed(None)
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.totals(), (1, 0))
+
+    async def test_priestess_voice_overridden_only_by_server_configuration(self):
+        self.env['PRIESTESS_VOICE_ID'] = 'priestess-only'
+        task = await self.call(character='priestess')
+        self.assertEqual(self.fish.sent[0]['voice']['reference_id'], 'priestess-only')
+        self.browser.feed(None)
+        await asyncio.wait_for(task, 2)
 
     async def test_expired_forged_or_unknown_occasion_never_dials(self):
         expired = await self.ticket()
@@ -196,8 +272,9 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_limits_do_not_leak_between_text_and_voice(self):
         ticket = await self.ticket()
         self.assertTrue(self.quota.reserve(seconds=preview.DAILY_SECONDS, messages=149))
-        with self.assertRaises(preview.web.HTTPTooManyRequests):
-            await self.access(request())
+        for character in ('nichika', 'priestess'):
+            with self.assertRaises(preview.web.HTTPTooManyRequests):
+                await self.access(request(character=character))
         await self.rejected(ticket, '额度不足')
         self.client.assert_not_called()
         self.assertTrue(self.quota.reserve(messages=1))
@@ -265,7 +342,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('你好。', self.messages[1][-2]['content'])
         blocked = Browser()
         self.socket.return_value = blocked
-        blocked.feed({'ticket': await self.ticket('chat')})
+        blocked.feed({'ticket': await self.ticket('chat', 'priestess')})
         blocked.feed({'text': '再来一次'})
         blocked.feed(None)
         await self.channel(request('chat', secret=''))
@@ -293,6 +370,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.browser.closed)
 
     async def test_phone_carries_binary_audio_and_never_speaks_subtitles_or_actions(self):
+        self.env['PRIESTESS_VOICE_ID'] = 'priestess-only'
         task = await self.call('birthday')
         await self.browser.expect('thinking')
         await self.browser.expect('text')
@@ -301,7 +379,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         start = self.fish.sent[0]
         self.assertEqual(start['type'], 'session.start')
         self.assertEqual(start['language'], 'ja')
-        self.assertEqual(start['voice']['reference_id'], duplex.VOICE)
+        self.assertEqual(start['voice']['reference_id'], 'b3757a5a71ba4078be1e25b446190975')
         spoken = [f for f in self.fish.sent if f['type'] == 'reply.text']
         self.assertEqual(''.join(f['text'] for f in spoken), 'もしもし。')
         self.assertTrue(spoken[-1]['last'])

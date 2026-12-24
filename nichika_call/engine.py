@@ -1,4 +1,4 @@
-"""Session-local Nichika dialogue. Never accept history, system prompts or tools from the client."""
+"""Session-local dialogue. Never accept history, system prompts or tools from the client."""
 
 from __future__ import annotations
 
@@ -18,9 +18,31 @@ from pet_ai.provider import ProviderError
 PET_DIR = Path(__file__).resolve().parents[1] / "pet_ai"
 MAX_INPUT = 500
 MAX_TURNS = 8
+
+
+@dataclass(frozen=True)
+class Character:
+    persona: str
+    voice_env: str
+    default_voice: str
+    phone_style: str
+
+
+# Keep all role-specific choices together. Never build a file path or a voice from request data.
+CHARACTERS = {
+    "nichika": Character(
+        "nichika.md", "NICHIKA_VOICE_ID", "b3757a5a71ba4078be1e25b446190975",
+        "用轻快、坦率的日语。可以有一点犹豫或吐槽，不要用刻意的偶像腔。"),
+    "priestess": Character(
+        "static.md", "PRIESTESS_VOICE_ID", "19f22e57341749dd8927ede8f3b03766",
+        "日语语气平静、亲近，留一点余韵。自称用「私」，可以省略时就省略。"
+        "偶尔用「そうね」「かしら」这样的自然口吻，不要固定句尾，也不要讲成独白。"),
+}
+
 POSES = {"wait", "smile1", "smile3", "surp1", "think1"}
 OCCASIONS = {
     "outgoing": "访客拨给你，你刚接起电话。先自然地打个招呼。",
+    "signal": "对方刚接起你发出的未知信号。试着确认能否听见，然后自然地表明身份。不假设节日或对方的经历。",
     "new_song": "访客接听了你的来电。曲库刚上新，邀请对方听听，不猜曲名。",
     "return": "访客接听了你的来电。两周多没见，轻松地说声好久不见，不追问去向。",
     "anniversary": "访客接听了你的来电。今天是网站周年纪念，感谢对方来玩。",
@@ -40,7 +62,8 @@ _BASE = """
 _CHAT = "严格输出两行。第一行是自然的中文口语，一至三句，尽量在 100 字内。第二行是动作标记。"
 _PHONE = """
 严格输出三行。第一行会直接朗读，只用简短自然的日语口语，约 10 到 45 个日文字符。
-即使对方用中文说话，你也用日语回复。第二行是第一行的简体中文意译，不要增添内容。第三行是动作标记。
+即使对方用中文说话，你也用日语回复。像在电话里说话，接住刚才的细节，避免逐字翻译和重复称呼。
+第二行是第一行的简体中文意译，不要增添内容。第三行是动作标记。
 """
 
 
@@ -68,11 +91,12 @@ def _speech_style(rules: object) -> str:
     return "".join(parts)[:800]
 
 
-def _instructions(phone: bool, rules: object) -> str:
+def _instructions(character: Character, phone: bool, rules: object) -> str:
     safety = (PET_DIR / "prompts/safety.md").read_text(encoding="utf-8")
-    persona = (PET_DIR / "personas/nichika.md").read_text(encoding="utf-8")
+    persona = (PET_DIR / "personas" / character.persona).read_text(encoding="utf-8")
     if phone:
         persona = persona.replace("用自然的中文", "用自然的日语")
+        persona += "\n" + character.phone_style
     return "\n".join((safety, persona, _BASE, _PHONE + _speech_style(rules) if phone else _CHAT))
 
 
@@ -150,7 +174,8 @@ class _Turn:
 class Dialogue:
     """Use one instance per conversation. The caller owns timeouts, billing and access checks."""
 
-    def __init__(self):
+    def __init__(self, character: str = "nichika"):
+        self.character = CHARACTERS[character]
         self.speech_rules: dict | str | None = None
         self._turns: deque[_Turn] = deque(maxlen=MAX_TURNS)
         self._phone_turn: _Turn | None = None
@@ -188,7 +213,7 @@ class Dialogue:
         else:
             raise ValueError("empty_input")
 
-        system = _instructions(phone, self.speech_rules)
+        system = _instructions(self.character, phone, self.speech_rules)
         messages = [{"role": "system", "content": system}]
         for pair in self._turns:
             messages.append({"role": "user", "content": pair.prompt})
