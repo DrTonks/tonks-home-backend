@@ -1,0 +1,34 @@
+# 日花管理员聊天和视频电话
+
+个人主页开发服务器把 /api/nichika/ 单独转到本服务。只监听 127.0.0.1:9017，不会更改 Waitress、线上接口或 PM2。Python 3.11 及以上，在 sleepy 根目录安装原后端依赖以及本模块的 requirements.txt。
+
+## 本地运行
+
+使用原有的 SLEEPY_ADMIN_SECRET、SLEEPY_AI_ENDPOINT、SLEEPY_AI_API_KEY、SLEEPY_AI_MODEL。默认使用 DeepSeek。用 NICHIKA_FISH_KEY_FILE 指向只存放 Fish 密钥的本地文件，或在后端设置 FISH_AUDIO_API_KEY。推荐只授权 realtime:write，设置消费上限。只读后端环境变量和根目录不受版本控制的 .env。禁止把密钥写入前端变量。
+
+```powershell
+python -m pip install -r nichika_call/requirements.txt
+$env:NICHIKA_FISH_KEY_FILE = '本机密钥文件的完整路径'
+python -m nichika_call
+```
+
+另一个终端在主页目录运行 `pnpm dev`。用 localhost 或 127.0.0.1 访问，切换到日花，登录管理员后右击选择「自由聊天」或「视频电话」。开发时「预览来电」模拟圣诞来电，不计入每日主动来电次数。生产构建中的聊天和通话都需要管理员权限。
+
+## 会话与费用
+
+- 自由聊天只保留本次连接最近八轮，中文回答。每次最多 500 字，共享上限每分钟 15 条、每天 150 条。与原有的预设问答分开，不读私人记忆、执行命令或联网检索。
+- 视频为日花立绘，会移动当前画布。登录管理员后由服务端验证管理员请求头，签发 45 秒单次票据。仅在点击接听或拨打后申请麦克风，成功后向 Fish Live 3 传输声音，向 DeepSeek 发送识别文本和当前会话。来电只发场景类别，不发生日日期或歌曲列表。站点不保存录音与聊天正文，第三方服务按其政策处理。
+- 一次最多五分钟，连续 45 秒无语音结束，每日 1200 秒，共享一个通话名额。连接前保守预留五分钟，不够五分钟将不再发票。正常结束退回未用部分。额度计数仅包含日期、秒数、消息数，保存在当前用户目录 .tonks/phone-usage.sqlite3。保持单进程运行。端到端静音也计费，不能靠静音省钱。
+- 音色使用公告参考 ID，NICHIKA_VOICE_ID 可覆盖。Fish Duplex 官方 https://docs.fish.audio/features/duplex-api 。它和公告的 s3-pro-free 是独立产品，后者不能抵扣 Duplex 费用。
+- 客户端读取系统时区，服务端每日额度按运行服务器的本地日期。关页面会挂断，停止服务用 Ctrl+C。
+- 单元及离线集成测试不消耗 API 额度。运行 `python -m unittest discover -s nichika_call -t .`。
+
+
+## 生产部署
+
+独立进程只接收本机 Apache 的请求，核对精确的 HTTPS Origin，管理口令只发给本站 POST。聊天和语音各自需要一次性票据，WS 首包消费，不放在 URL 中。余额入口同样只接受管理员 POST，服务端合并 60 秒内的重复查询。自动来电前以不带鉴权的 HTTPS 请求检查 Fish 可达性，失败时不弹来电，不申请麦克风，15 秒后可重试。此检查不保证密钥可用。
+
+- 部署机需要 Python 3.11+、paramiko、本模块的 requirements.txt 和 pnpm install --frozen-lockfile。SLEEPY_SSH_FILE 默认使用仓库上级的 serverSSH.txt，验证 known_hosts 或设置已独立核对的 SLEEPY_SSH_SHA256_HEX（SSH 公钥 SHA-256 十六进制指纹）。
+- 服务器采用 Python 3.11+、systemd、Apache 2.4.47+，需 venv、proxy_http、headers。安装前确认 install.py 中的目录、虚拟主机与现网一致。将 Fish 密钥通过受保护的文件传输写入 /opt/tonks-dialogue/private/fish，root 专有目录 0700，文件 0600。不要放入仓库、URL、环境文件模板或前端。systemd 通过 LoadCredential 提供密钥和从 /var/sleepy/.env 筛选的管理员及 AI 配置。更换 Fish 文件后重启 tonks-dialogue，变更主后端的管理员口令或 AI 配置后重新发布独立服务。
+- 语音需要实时权限，余额另需 billing:read，生产使用单独的只读文件 /opt/tonks-dialogue/private/billing，同为 root 专有 0600，由 systemd 以 NICHIKA_BILLING_KEY_FILE 传入。缺权限或不可达不显示零余额。可通过 systemd 的 HTTPS_PROXY 配置本方受信任的网络出口，保留 TLS 证书验证。
+- 提交并推送 main 后运行 pnpm ship --nichika --dry-run 和 pnpm ship --nichika。只打包已提交的实现与人设，不上传其他工作区改动。每次变更对话服务或依赖的人设后单独运行，原有 pnpm ship 仍只发布主后端。部署会检查导入、Apache 配置和本地健康状态，激活失败则恢复前一软链接和代理配置。额度独立存放在 /var/lib/tonks-dialogue/usage.sqlite3，切版本不重置。用 systemctl is-active tonks-dialogue 和 curl --fail http://127.0.0.1:9017/health 排查。发布后还应检查公网匿名拒绝、管理员票据、WS 和服务商连通性。

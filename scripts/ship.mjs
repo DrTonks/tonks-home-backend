@@ -8,6 +8,14 @@ import SftpClient from 'ssh2-sftp-client';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = process.argv.slice(2);
+if (args[0] === '--nichika') {
+  const executable = process.env.SLEEPY_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const result = spawnSync(executable, ['scripts/ship_nichika.py', ...args.slice(1)], {
+    cwd: root, stdio: 'inherit', windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
 const usage = '用法: pnpm ship [--dry-run] [--env-file /path/to/production.env]；pnpm ship:check';
 let mode = 'deploy';
 let envFile;

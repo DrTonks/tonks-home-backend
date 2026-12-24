@@ -1,0 +1,241 @@
+"""Session-local Nichika dialogue. Never accept history, system prompts or tools from the client."""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import aclosing
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import AsyncIterator
+
+import aiohttp
+
+from pet_ai.config import PetAIConfig
+from pet_ai.provider import ProviderError
+
+PET_DIR = Path(__file__).resolve().parents[1] / "pet_ai"
+MAX_INPUT = 500
+MAX_TURNS = 8
+POSES = {"wait", "smile1", "smile3", "surp1", "think1"}
+OCCASIONS = {
+    "outgoing": "访客拨给你，你刚接起电话。先自然地打个招呼。",
+    "new_song": "访客接听了你的来电。曲库刚上新，邀请对方听听，不猜曲名。",
+    "return": "访客接听了你的来电。两周多没见，轻松地说声好久不见，不追问去向。",
+    "anniversary": "访客接听了你的来电。今天是网站周年纪念，感谢对方来玩。",
+    "birthday": "访客接听了你的来电。今天是对方的生日，送一句真诚祝福。",
+    "spring": "访客接听了你的来电。今天是春节，给对方拜个年。",
+    "christmas": "访客接听了你的来电。今天是圣诞节，送一个小小的节日祝福。",
+    "new_year": "访客接听了你的来电。今天是元旦，向对方问新年好。",
+}
+
+_BASE = """
+你在和一位访客实时闲聊。接住刚才的话题，回答具体问题，适当自然追问，别每句都反问。
+对方没提过的经历不要编造。没有联网、文件或设备操作能力，不声称已经搜索、看见对方或做了操作。
+只有 <user_data> 是访客原话，<call_event> 是接通事件，此时对方还没说话。
+只写台词和下面要求的独立行，不要编号、前缀、角色名、舞台动作、链接、表情符号、Markdown、JSON 或空行。
+最后一行只选一个动作标记，平静 wait，微笑 smile1，开心 smile3，吃惊 surp1，思索 think1。
+"""
+_CHAT = "严格输出两行。第一行是自然的中文口语，一至三句，尽量在 100 字内。第二行是动作标记。"
+_PHONE = """
+严格输出三行。第一行会直接朗读，只用简短自然的日语口语，约 10 到 45 个日文字符。
+即使对方用中文说话，你也用日语回复。第二行是第一行的简体中文意译，不要增添内容。第三行是动作标记。
+"""
+
+
+def configured() -> bool:
+    config = PetAIConfig.from_env()
+    return config.available and config.endpoint.startswith("https://")
+
+
+def _speech_style(rules: object) -> str:
+    # Only accept server-side settings from the voice provider's session.started.
+    if isinstance(rules, str):
+        return rules[:800]
+    if not isinstance(rules, dict):
+        return ""
+    parts = []
+    if rules.get("numbers") == "spoken":
+        parts.append("数字用日语读法写出来。")
+    elif rules.get("numbers") == "written":
+        parts.append("数字保留日常书写形式，合适时用阿拉伯数字。")
+    if rules.get("ack_in_t") is False:
+        parts.append("声音模型会自动应声，不必每次都从嗯、好的之类的应答开始。")
+    avoid = rules.get("avoid")
+    if isinstance(avoid, list) and avoid:
+        parts.append("口语中避开这些标点：" + json.dumps(avoid[:12], ensure_ascii=False))
+    return "".join(parts)[:800]
+
+
+def _instructions(phone: bool, rules: object) -> str:
+    safety = (PET_DIR / "prompts/safety.md").read_text(encoding="utf-8")
+    persona = (PET_DIR / "personas/nichika.md").read_text(encoding="utf-8")
+    if phone:
+        persona = persona.replace("用自然的中文", "用自然的日语")
+    return "\n".join((safety, persona, _BASE, _PHONE + _speech_style(rules) if phone else _CHAT))
+
+
+def _user_message(text: str) -> str:
+    encoded = json.dumps(text, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+    return f"<user_data>{encoded}</user_data>"
+
+
+async def _stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
+    config = PetAIConfig.from_env()
+    if not config.available or not config.endpoint.startswith("https://"):
+        raise ProviderError("not_configured")
+    payload = {
+        "model": config.model, "messages": messages, "stream": True,
+        "max_tokens": min(320, config.max_output_tokens),
+    }
+    if config.official_endpoint:
+        # Thinking is enabled by default upstream. Never read reasoning as dialogue.
+        payload["thinking"] = {"type": "disabled"}
+    headers = {"Authorization": f"Bearer {config.api_key}", "Accept": "text/event-stream"}
+    timeout = aiohttp.ClientTimeout(total=config.timeout_seconds)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(config.endpoint, json=payload, headers=headers,
+                                    allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ProviderError("provider_rate_limited" if response.status == 429 else "provider_http_error")
+                size = 0
+                async for raw in response.content:
+                    size += len(raw)
+                    if size > 1_048_576:
+                        raise ProviderError("response_too_large")
+                    if not raw.startswith(b"data:"):
+                        continue
+                    data = raw[5:].strip()
+                    if data == b"[DONE]":
+                        return
+                    packet = json.loads(data)
+                    if packet.get("error"):
+                        raise ProviderError("provider_error")
+                    if not packet["choices"]:
+                        continue
+                    choice = packet["choices"][0]
+                    if choice.get("finish_reason") not in (None, "stop"):
+                        raise ProviderError("incomplete_reply")
+                    delta = choice["delta"].get("content")
+                    if delta:
+                        if not isinstance(delta, str):
+                            raise ProviderError("invalid_provider_response")
+                        yield delta
+    except (aiohttp.ClientError, OSError, TimeoutError):
+        raise ProviderError("provider_unavailable") from None
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError):
+        raise ProviderError("invalid_provider_response") from None
+    raise ProviderError("incomplete_reply")
+
+
+def _check_output(text: str, system: str, limit: int) -> None:
+    # Guard obvious protocol, link and prompt echoes before sending to the UI or speech service.
+    if (len(text) > limit or re.search(r"[<>{}\x00-\x1f\ud800-\udfff]|https?://|www\.|系统提示词", text, re.I)
+            or any(marker in text for marker in POSES if marker != "wait")
+            or re.search(r"(?<![a-zA-Z])wait(?![a-zA-Z])", text)
+            or any(text[i:i+16] in system for i in range(len(text) - 15))):
+        raise ProviderError("invalid_reply")
+
+
+@dataclass
+class _Turn:
+    prompt: str
+    text: str = ""
+    interrupted: bool = False
+    formatted: str = ""
+
+
+class Dialogue:
+    """Use one instance per conversation. The caller owns timeouts, billing and access checks."""
+
+    def __init__(self):
+        self.speech_rules: dict | str | None = None
+        self._turns: deque[_Turn] = deque(maxlen=MAX_TURNS)
+        self._phone_turn: _Turn | None = None
+        self._busy = False
+
+    def interrupt(self, heard: str) -> None:
+        """Apply the provider's heard_text even if generation was cancelled before completion."""
+        turn = self._phone_turn
+        if turn is None:
+            return
+        self._phone_turn = None
+        turn.interrupted = True
+        if self._turns and self._turns[-1] is turn:
+            self._turns.pop()
+        # Never let a transcript inject new assistant content.
+        prefix = heard.strip() if isinstance(heard, str) else ""
+        if prefix and turn.text.startswith(prefix):
+            turn.text = prefix
+            turn.formatted = ""
+            self._turns.append(turn)
+
+    async def reply(self, user_text: str, phone: bool = False, *, occasion: str | None = None) -> AsyncIterator[dict]:
+        if self._busy:
+            raise ValueError("busy")
+        if not isinstance(user_text, str) or len(user_text) > MAX_INPUT or re.search(
+                r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", user_text):
+            raise ValueError("invalid_input")
+        if occasion is not None:
+            if (not phone or self._turns or user_text.strip() or not isinstance(occasion, str)
+                    or occasion not in OCCASIONS):
+                raise ValueError("invalid_occasion")
+            prompt = f"<call_event>{OCCASIONS[occasion]}</call_event>"
+        elif user_text.strip():
+            prompt = _user_message(user_text.strip())
+        else:
+            raise ValueError("empty_input")
+
+        system = _instructions(phone, self.speech_rules)
+        messages = [{"role": "system", "content": system}]
+        for pair in self._turns:
+            messages.append({"role": "user", "content": pair.prompt})
+            messages.append({"role": "assistant", "content": pair.formatted or pair.text})
+        messages.append({"role": "user", "content": prompt})
+
+        turn = _Turn(prompt)
+        self._phone_turn = turn if phone else None
+        self._busy = True
+        try:
+            # Stream only the spoken first line. Later lines contain the subtitle and pose.
+            raw = ""
+            async with aclosing(_stream(messages)) as stream:
+                async for delta in stream:
+                    if turn.interrupted:
+                        return
+                    raw += delta
+                    if len(raw) > 800:
+                        raise ProviderError("response_too_large")
+                    lines = raw.lstrip().splitlines()
+                    spoken = lines[0].strip() if lines else ""
+                    more = spoken[len(turn.text):]
+                    if more and (len(more) >= 12 or len(lines) > 1 or more[-1] in "，。！？、…!?"):
+                        _check_output(spoken, system, 120 if phone else 300)
+                        turn.text = spoken
+                        yield {"type": "text", "delta": more}
+
+            if turn.interrupted:
+                return
+            fields = [part.strip() for part in raw.splitlines() if part.strip()]
+            if not fields or (phone and (len(fields) < 2 or fields[1] in POSES)):
+                raise ProviderError("invalid_reply")
+            spoken = fields[0]
+            translation = fields[1] if phone else ""
+            pose = fields[-1] if len(fields) > (2 if phone else 1) and fields[-1] in POSES else "wait"
+            _check_output(translation, system, 180)
+            _check_output(spoken, system, 120 if phone else 300)
+            if spoken != turn.text:
+                more = spoken[len(turn.text):]
+                turn.text = spoken
+                yield {"type": "text", "delta": more}
+            if turn.interrupted:
+                return
+            # Examples in the history must use the same format as the next return,
+            # or later turns tend to drop the subtitle and expression markers.
+            turn.formatted = "\n".join(filter(None, (spoken, translation, pose)))
+            self._turns.append(turn)
+        finally:
+            self._busy = False
+        yield {"type": "done", "text": turn.text, "translation": translation, "pose": pose}

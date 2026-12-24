@@ -1,0 +1,32 @@
+[Unit]
+Description=Tonks administrator chat and voice
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/tonks-dialogue/current
+ExecStart=/opt/tonks-dialogue/current/venv/bin/python -B -m nichika_call
+Restart=on-failure
+RestartSec=3
+StateDirectory=tonks-dialogue
+StateDirectoryMode=0700
+UMask=0077
+Environment=TZ=Asia/Shanghai
+Environment=NICHIKA_PUBLIC_ORIGIN=https://tonks.top
+Environment=NICHIKA_USAGE_DB=/var/lib/tonks-dialogue/usage.sqlite3
+LoadCredential=fish:/opt/tonks-dialogue/private/fish
+LoadCredential=backend:/opt/tonks-dialogue/private/api.json
+LoadCredential=billing:/opt/tonks-dialogue/private/billing
+Environment=NICHIKA_BILLING_KEY_FILE=%d/billing
+Environment=NICHIKA_FISH_KEY_FILE=%d/fish
+Environment=NICHIKA_CONFIG_FILE=%d/backend
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
