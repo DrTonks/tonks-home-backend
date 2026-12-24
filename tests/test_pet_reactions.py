@@ -50,6 +50,17 @@ class ReactionTests(unittest.TestCase):
         self.assertNotIn('emoji_id', events[-1])
         self.assertIn('可靠资料', events[-1]['reply'])
 
+    def test_nichika_can_send_a_personal_reaction_in_the_same_call(self):
+        provider = FakeProvider([{'content': '{"reply":"那一起唱吧！","emoji_id":"n_music"}'}])
+        service = PetAIService(config(), provider=provider)
+        request = validate_payload({'pet_id': 'nichika', 'question_id': 'q_mood', 'answer': '开心'})
+        self.assertEqual(list(service.events(request))[-1],
+                         {'type': 'result', 'reply': '那一起唱吧！', 'emoji_id': 'n_music'})
+        self.assertEqual(len(provider.calls), 1)
+        self.assertIn('n_music', provider.calls[0]['messages'][0]['content'])
+        for pet in ('live2d', 'static'):
+            self.assertNotIn('n_music', {item['id'] for item in choices(pet)})
+
     def test_nichika_uses_her_own_persona_and_skips_unrelated_emoji(self):
         for stream in (False, True):
             app = Flask(__name__)

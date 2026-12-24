@@ -247,6 +247,104 @@
       "pets": [
         "live2d"
       ]
+    },
+    {
+      "id": "n_startle",
+      "description": "突然被戳到，吓了一跳",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_curious",
+      "description": "好奇地歪头，没听明白",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_music",
+      "description": "轻快地哼歌，心情很好",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_idea",
+      "description": "灵光一闪，想到办法",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_thanks",
+      "description": "送一颗爱心，表示感谢",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_moved",
+      "description": "眼泪汪汪，有点感动",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_ok",
+      "description": "比个 OK，交给我吧",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_cheer",
+      "description": "笑着加油，替你高兴",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_angry",
+      "description": "气鼓鼓地抗议",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_flat",
+      "description": "眯眼看你，有一点无语",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_sweat",
+      "description": "紧张冒汗，有点尴尬",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_wave",
+      "description": "挥爪打招呼",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_star",
+      "description": "眼睛闪闪发亮，期待新事物",
+      "pets": [
+        "nichika"
+      ]
+    },
+    {
+      "id": "n_rest",
+      "description": "趴着等你，偷偷休息",
+      "pets": [
+        "nichika"
+      ]
     }
   ]
 }
