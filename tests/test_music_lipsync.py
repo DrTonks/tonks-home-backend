@@ -64,6 +64,153 @@ class MusicLipSyncTests(unittest.TestCase):
         self.delete(child["filename"])
         self.delete(parent)
 
+    def recording(self, artist, parent=""):
+        response = self.client.post("/music/upload?secret=music-test", data={
+            "file": (io.BytesIO(artist.encode()), "song.mp3"), "artist": artist, "versionOf": parent,
+            "cover": (io.BytesIO(b"cover"), "art.png"), "lyrics": (io.BytesIO(b"[00:00]line"), "line.lrc"),
+            "isAiCover": "true" if parent else "false",
+        }).get_json()
+        self.assertTrue(response["success"])
+        return response["file"]["filename"]
+
+    def delete_version(self, group, target):
+        return self.client.post("/music/delete?secret=music-test", json={
+            "filename": target, "groupFilename": group,
+        }).get_json()
+
+    @patch.object(lipsync, "generate", return_value=b"\x00\x7f")
+    def test_promote_version_preserves_order_files_and_mouth_tracks(self, generate):
+        before, base, after = self.upload(), self.recording("original"), self.upload()
+        alt = self.recording("second", base)
+        sibling = self.recording("third", base)
+        self.client.post("/music/reorder?secret=music-test", json={"order": [alt, before, base, after, sibling]})
+        self.assertEqual(self.cache.sync(), 0)
+        self.cache.wake.clear()
+        result = self.delete_version(base, base)
+        self.assertTrue(result["success"])
+        self.assertEqual((result["deleted"], result["promoted"]), (base, alt))
+        self.assertTrue(self.cache.wake.is_set())
+        tracks = self.client.get("/music/list").get_json()["music"]
+        self.assertEqual([t["filename"] for t in tracks], [before, alt, after, sibling])
+        self.assertNotIn("versionOf", tracks[1])
+        self.assertEqual(tracks[3]["versionOf"], alt)
+        self.assertTrue(all(t["hasLyrics"] and t["hasCover"] and t["hasLipSync"] and t["isAiCover"]
+                            for t in [tracks[1], tracks[3]]))
+        for suffix in ("", ".lrc", ".cover.png"):
+            self.assertFalse((self.cache.music / (base + suffix)).exists())
+        self.assertIsNone(self.cache.read(base))
+        self.assertEqual(self.cache.sync(), 0)
+        self.assertEqual(generate.call_count, 5)
+        self.assertFalse(self.delete_version(base, sibling)["success"])
+        self.assertEqual(self.delete_version(alt, sibling)["deleted"], sibling)
+        self.assertEqual(self.cache.names(), [before, alt, after])
+
+    def test_stale_unscoped_delete_cannot_remove_promoted_last_recording(self):
+        base = self.recording("original")
+        alt = self.recording("second", base)
+
+        def remove(name, **flags):
+            return self.client.post("/music/delete?secret=music-test", json={
+                "filename": name, **flags,
+            }).get_json()
+
+        self.assertEqual(remove(base, single=True)["code"], "conflict")
+        self.assertEqual(remove(alt, single=True)["code"], "conflict")
+        self.assertFalse(remove(alt, single=True, groupFilename=base)["success"])
+        self.assertEqual(self.delete_version(base, base)["promoted"], alt)
+        self.assertEqual(remove(alt)["code"], "conflict")
+        self.assertEqual(self.cache.names(), [alt])
+        self.assertTrue((self.cache.music / alt).exists())
+        self.assertNotIn("_promotedVersion", self.client.get("/music/list").get_json()["music"][0])
+        self.assertTrue(remove(alt, single=True)["success"])
+        self.assertEqual(self.cache.names(), [])
+
+    def test_read_during_delete_cannot_discard_promotion(self):
+        base = self.recording("original")
+        alt = self.recording("second", base)
+        store = self.client.application.extensions["sleepy_runtime"].d
+        mkstemp = tempfile.mkstemp
+
+        def read_before_write(*args, **kwargs):
+            # A concurrent list request reloads the old file while save is in progress.
+            store.load()
+            return mkstemp(*args, **kwargs)
+
+        with patch("sleepy_app.common.data.tempfile.mkstemp", side_effect=read_before_write) as create:
+            result = self.delete_version(base, base)
+        create.assert_called_once()
+        self.assertEqual(result["promoted"], alt)
+        self.assertFalse((self.cache.music / base).exists())
+        self.assertEqual(self.cache.names(), [alt])
+        self.assertNotIn("versionOf", self.listing())
+
+    def test_readers_cannot_restore_old_group_during_promotion(self):
+        runtime = self.client.application.extensions["sleepy_runtime"]
+        base = self.recording("original")
+        alt = self.recording("second", base)
+        started = [threading.Event(), threading.Event()]
+
+        def read(index):
+            started[index].set()
+            if not index:
+                runtime.d.load()
+                return runtime.d.data["music_files"]
+            return runtime.d.dget("music_files")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with runtime.write_lock:
+                readers = [pool.submit(read, i) for i in range(2)]
+                for event in started:
+                    self.assertTrue(event.wait(5))
+                # A listing begun before the replacement must observe the new
+                # grouping once this transaction releases its lock.
+                self.assertEqual(self.delete_version(base, base)["promoted"], alt)
+                self.assertFalse(any(reader.done() for reader in readers))
+            for reader in readers:
+                tracks = reader.result(timeout=5)
+                self.assertEqual([t["filename"] for t in tracks], [alt])
+                self.assertNotIn("versionOf", tracks[0])
+        self.assertFalse(self.delete_version(base, alt)["success"])
+        self.assertTrue((self.cache.music / alt).exists())
+
+    def test_version_deletion_checks_membership_admin_and_stale_last_take(self):
+        base, other = self.recording("original"), self.upload()
+        alt = self.recording("second", base)
+        orphan = self.cache.music / "orphan.mp3"
+        orphan.write_bytes(b"untouched")
+        self.assertFalse(self.client.post("/music/delete", json={
+            "filename": alt, "groupFilename": base,
+        }).get_json()["success"])
+        for group, name in [(base, other), (other, alt), (None, alt), ("", alt), (base, orphan.name),
+                            (base, "../" + alt), (base, None), (base, base + ".lrc")]:
+            self.assertFalse(self.delete_version(group, name)["success"])
+        self.assertEqual(self.cache.names(), [base, other, alt])
+        self.assertTrue(orphan.is_file())
+        unrelated = self.cache.music / (alt + ".cover-sample.mp3")
+        unrelated.write_bytes(b"other")
+        result = self.delete_version(base, alt)
+        self.assertEqual(result["deleted"], alt)
+        self.assertIsNone(result["promoted"])
+        self.assertTrue(unrelated.is_file())
+        self.assertFalse(self.delete_version(base, base)["success"])
+        self.assertEqual(self.cache.names(), [base, other])
+        for suffix in ("", ".lrc", ".cover.png"):
+            self.assertTrue((self.cache.music / (base + suffix)).is_file())
+            self.assertFalse((self.cache.music / (alt + suffix)).exists())
+
+    def test_bundled_originals_protected_but_uploaded_versions_removable(self):
+        for base in ["ECLIPSE_4a41e344.mp3", "xiaoban_de7cfddb.mp3"]:
+            (self.cache.music / base).write_bytes(b"base")
+            self.client.application.extensions["sleepy_runtime"].d.dset(
+                "music_files", [{"filename": base, "title": "song", "artist": "original"}])
+            alt = self.recording("another", base)
+            self.assertFalse(self.delete_version(base, base)["success"])
+            self.assertEqual(self.delete_version(base, alt)["deleted"], alt)
+            result = self.client.post("/music/delete?secret=music-test", json={"filename": base})
+            self.assertFalse(result.get_json()["success"])
+            self.assertTrue((self.cache.music / base).is_file())
+            self.assertEqual(self.cache.names(), [base])
+
     def test_upload_ai_cover_metadata(self):
         for fields, expected in [({}, False), ({"isAiCover": "true"}, True), ({"isAiCover": "false"}, False)]:
             data = {"file": (io.BytesIO(b"source"), "song.mp3"), "artist": "七草日花", **fields}

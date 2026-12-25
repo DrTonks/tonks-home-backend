@@ -6,6 +6,7 @@ import os
 import sleepy_app.common.responses as u
 from jsonc_parser.parser import JsoncParser as jsonp
 import tempfile
+import threading
 
 
 def initJson(filename="data.json"):
@@ -23,6 +24,9 @@ def initJson(filename="data.json"):
 
 class data:
     def __init__(self, filename="data.json"):
+        # Share one lock with read-modify-write transactions. A reader must
+        # not overwrite self.data from an old file handle during a promotion.
+        self.lock = threading.RLock()
         self.filename = os.path.abspath(filename)
         os.makedirs(os.path.dirname(self.filename), exist_ok=True)
         if not os.path.exists(self.filename):
@@ -32,26 +36,27 @@ class data:
             self.data = json.load(file)
 
     def load(self):
-        with open(self.filename, 'r', encoding='utf-8') as file:
+        with self.lock, open(self.filename, 'r', encoding='utf-8') as file:
             self.data = json.load(file)
 
-    def save(self):
-        # 原子写入到临时文件然后替换，避免写入中断造成损坏
-        fd, tmp_path = tempfile.mkstemp(prefix='data_', suffix='.json', dir=os.path.dirname(self.filename))
-        with os.fdopen(fd, 'w', encoding='utf-8') as file:
-            json.dump(self.data, file, indent=4, ensure_ascii=False)
-        os.replace(tmp_path, self.filename)
+    def save(self, snapshot=None):
+        with self.lock:
+            if snapshot is None:
+                snapshot = self.data
+            # 原子写入到临时文件然后替换，避免写入中断造成损坏
+            fd, tmp_path = tempfile.mkstemp(prefix='data_', suffix='.json', dir=os.path.dirname(self.filename))
+            with os.fdopen(fd, 'w', encoding='utf-8') as file:
+                json.dump(snapshot, file, indent=4, ensure_ascii=False)
+            os.replace(tmp_path, self.filename)
+            self.data = snapshot
 
     def dset(self, name, value):
-        self.data[name] = value
-        # 使用 save 做原子写入
-        self.save()
+        with self.lock:
+            snapshot = self.data.copy()
+            snapshot[name] = value
+            self.save(snapshot)
 
     def dget(self, name):
-        with open(self.filename, 'r', encoding='utf-8') as file:
-            self.data = json.load(file)
-            try:
-                gotdata = self.data[name]
-            except KeyError:
-                gotdata = None
-            return gotdata
+        with self.lock:
+            self.load()
+            return self.data.get(name)

@@ -6,6 +6,43 @@ from sleepy_app.media.lipsync import LipSync
 from werkzeug.utils import secure_filename
 import uuid
 
+# Keep in sync with tonks-home/src/lib/performances.ts. Its bundled recordings
+# rely on the original file's playlist entry and lyrics.
+BUNDLED_ORIGINALS = {'ECLIPSE_4a41e344.mp3', 'xiaoban_de7cfddb.mp3'}
+
+
+def _without_version(tracks, group, filename):
+    """Validate the displayed group and remove one recording, retaining its queue slot."""
+    original = next((t for t in tracks if t['filename'] == group and not t.get('versionOf')), None)
+    versions = [t for t in tracks if t.get('versionOf') == group]
+    # A stale confirmation must never remove the last recording or an unrelated song.
+    if not original or not versions:
+        raise ValueError('music group changed, refresh the playlist')
+    if filename != group:
+        target = next((t for t in versions if t['filename'] == filename), None)
+        if not target:
+            raise ValueError('music version not in group, refresh the playlist')
+        return [t for t in tracks if t is not target], None
+
+    # Replace the original in place, even when playlists were reordered and the
+    # promoted version appears before it. Its media files retain their own names.
+    first = versions[0]
+    promoted = dict(first)
+    del promoted['versionOf']
+    # Old tabs can still try to delete this as an alternate by filename only.
+    promoted['_promotedVersion'] = True
+    remaining = []
+    for track in tracks:
+        if track is first:
+            continue
+        if track is original:
+            track = promoted
+        elif track.get('versionOf') == group:
+            track = {**track, 'versionOf': promoted['filename']}
+        remaining.append(track)
+    return remaining, promoted['filename']
+
+
 class MediaService:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -34,6 +71,7 @@ class MediaService:
         versions = self.lipsync.versions()
         for m in music_files:
             item = dict(m)
+            item.pop('_promotedVersion', None)
             fname = os.path.basename(m.get('filename', ''))
             item['hasLyrics'] = bool(fname) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, fname + '.lrc'))
             item['hasLipSync'] = fname in versions
@@ -117,7 +155,8 @@ class MediaService:
         """Remove covers for one track, optionally preserving the freshly written file."""
         prefix = f'{os.path.basename(music_filename)}.cover'
         for name in os.listdir(self.runtime.MUSIC_DIR):
-            if name.startswith(prefix) and name != keep:
+            stem, ext = os.path.splitext(name)
+            if stem == prefix and ext.lower() in self.runtime.ALLOWED_COVER_EXTENSIONS and name != keep:
                 try:
                     os.remove(os.path.join(self.runtime.MUSIC_DIR, name))
                 except FileNotFoundError:
@@ -186,8 +225,7 @@ class MediaService:
         parent = request.form.get('versionOf', '').strip()
         if parent and not request.form.get('artist', '').strip():
             return self.runtime.common_security.reterr(code='bad request', message='artist is required for a version')
-        # This synchronized recording ships in the frontend, outside music_files.
-        if parent == 'ECLIPSE_4a41e344.mp3' and request.form.get('artist', '').strip() == '七草日花':
+        if parent in BUNDLED_ORIGINALS and request.form.get('artist', '').strip() == '七草日花':
             return self.runtime.common_security.reterr(code='bad request', message='duplicate bundled singer')
         ai_flag = request.form.get('isAiCover', 'false')
         if ai_flag not in ('true', 'false'):
@@ -295,7 +333,7 @@ class MediaService:
 
 
     def music_delete(self):
-        """删除音乐文件（需管理员密钥）"""
+        """删除单曲或明确选中的一个版本（需管理员密钥）"""
         auth_err = self.runtime.common_security.require_admin()
         if auth_err:
             return auth_err
@@ -308,34 +346,53 @@ class MediaService:
         if body is None:
             return self.runtime.common_security.reterr(code='bad request', message='request body is required')
 
-        try:
-            if not isinstance(body, dict):
-                return self.runtime.common_security.reterr(code='bad request', message='expected JSON object')
-            filename = body.get('filename', '')
-        except AttributeError:
+        if not isinstance(body, dict):
             return self.runtime.common_security.reterr(code='bad request', message='expected JSON object')
 
-        if not filename:
+        safe_name = body.get('filename')
+        if not isinstance(safe_name, str) or not safe_name:
             return self.runtime.common_security.reterr(code='bad request', message='filename is required')
-
-        safe_name = os.path.basename(filename)
+        if safe_name in ('.', '..') or any(c in safe_name for c in '/\\:\0'):
+            return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
+        if safe_name in BUNDLED_ORIGINALS:
+            return self.runtime.common_security.reterr(code='bad request', message='original required by bundled version')
+        group = body.get('groupFilename')
+        if 'groupFilename' in body and (not isinstance(group, str) or not group):
+            return self.runtime.common_security.reterr(code='bad request', message='invalid groupFilename')
+        if 'single' in body and (body['single'] is not True or group):
+            return self.runtime.common_security.reterr(code='bad request', message='invalid single flag')
         file_path = os.path.join(self.runtime.MUSIC_DIR, safe_name)
 
-        # 从列表中移除
+        promoted = None
         with self.runtime.write_lock:
             self.runtime.d.load()
             music_files = self.runtime.d.data.get('music_files', [])
-            if any(m.get('versionOf') == safe_name for m in music_files):
-                return self.runtime.common_security.reterr(code='bad request', message='remove alternate versions first')
-            new_list = [m for m in music_files if m.get('filename') != safe_name]
+            if group:
+                try:
+                    new_list, promoted = _without_version(music_files, group, safe_name)
+                except ValueError as exc:
+                    return self.runtime.common_security.reterr(code='conflict', message=str(exc))
+            else:
+                target = next((m for m in music_files if m.get('filename') == safe_name), None)
+                if body.get('single'):
+                    if not target or target.get('versionOf') or any(m.get('versionOf') == safe_name for m in music_files):
+                        return self.runtime.common_security.reterr(code='conflict', message='song changed, refresh the playlist')
+                elif target and target.get('_promotedVersion'):
+                    return self.runtime.common_security.reterr(code='conflict', message='version promoted, refresh the playlist')
+                if any(m.get('versionOf') == safe_name for m in music_files):
+                    return self.runtime.common_security.reterr(code='bad request', message='remove alternate versions first')
+                new_list = [m for m in music_files if m.get('filename') != safe_name]
 
             if len(new_list) == len(music_files):
-                # 没有找到对应的记录
-                if os.path.isfile(file_path):
-                    # 文件存在但列表中没有记录，仍然删除文件
+                # Legacy orphan cleanup accepts only an exact audio filename.
+                # A case variant on Windows could otherwise delete a listed recording.
+                ext = os.path.splitext(safe_name)[1].lower()
+                if (ext in self.runtime.ALLOWED_MUSIC_EXTENSIONS and os.path.isfile(file_path)
+                        and safe_name in os.listdir(self.runtime.MUSIC_DIR)):
                     os.remove(file_path)
                     u.info(f'Music file deleted (orphan): {safe_name}')
-                    return u.format_dict({'success': True, 'code': 'OK', 'note': 'file was orphaned, removed from disk'})
+                    return u.format_dict({'success': True, 'code': 'OK', 'deleted': safe_name,
+                                          'promoted': None, 'note': 'file was orphaned, removed from disk'})
                 return self.runtime.common_security.reterr(code='not found', message=f'music file not found in list: {safe_name}')
 
             self.runtime.d.dset('music_files', new_list)
@@ -360,7 +417,7 @@ class MediaService:
         self.lipsync.wake.set()
 
         u.info(f'Music deleted: {safe_name}')
-        return u.format_dict({'success': True, 'code': 'OK', 'deleted': safe_name})
+        return u.format_dict({'success': True, 'code': 'OK', 'deleted': safe_name, 'promoted': promoted})
 
 
     def music_reorder(self):

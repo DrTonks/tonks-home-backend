@@ -50,7 +50,7 @@
 | GET | `/music/<filename>` | 无 | 音乐流媒体 |
 | GET | `/music/lyrics/<filename>` | 无 | 歌词（LRC）|
 | POST | `/music/upload` | 管理员 | 上传音乐（可选一并传歌词）|
-| POST | `/music/delete` | 管理员 | 删除音乐（联动删歌词）|
+| POST | `/music/delete` | 管理员 | 删除单曲或其中一个录音版本 |
 | GET | `/calendar/events` | 无 | 日历事件列表 |
 | POST | `/calendar/events` | 管理员 | 增/改/删事件 |
 | GET | `/calendar/holidays` | 无 | 公共节假日 |
@@ -1307,23 +1307,42 @@ async uploadMusic(file, title, artist, lyrics) {
 
 ---
 
-### POST `/music/delete` — 删除音乐文件
+### POST `/music/delete` — 删除单曲或指定版本
 
-删除音频的同时会联动删除其配对的 `.lrc` 歌词（若存在）。
+仅管理员可用。每次只删除一个录音及其配对的 `.lrc` 歌词、封面和口型缓存。
+单版本歌曲传 `filename` 和 `single: true`，服务端确认它仍是独立单曲才删除。多版本歌曲传 `filename` 和 `groupFilename`，后者是打开选择框时主版本的文件名。
+旧客户端仅传 `filename` 时，若该录音已从其他版本提升为主版本，服务端会拒绝删除。请刷新页面并重新确认。
 
-**请求体** (JSON):
+**删除上传的其他版本**
 ```json
 {
-    "filename": "song_a1b2c3d4.mp3"
+    "filename": "alternate_b2c3d4e5.mp3",
+    "groupFilename": "song_a1b2c3d4.mp3"
 }
 ```
 
-**响应 — 成功**:
+**删除主版本**
+
+两个字段都填主版本的文件名。服务端将列表中的第一个上传版本移到原播放位置，保留它自己的媒体文件和元数据，并更新其他录音的 `versionOf`。不传 `groupFilename` 时仍会拒绝删除有其他版本的主版本。
+
+```json
+{
+    "filename": "song_a1b2c3d4.mp3",
+    "groupFilename": "song_a1b2c3d4.mp3"
+}
+```
+
+**成功响应**
+
+`promoted` 返回接替主版本的文件名，没有提升版本时为 `null`。删除成功后应刷新曲库。若分组已改变或只剩一个版本，带 `groupFilename` 的请求将返回 `success: false`、`code: "conflict"`，应刷新曲库后重新确认。
+前端预置的《Eclipse》和《小半》翻唱依赖主版本的歌词，这两首的主版本受保护，仍可单删额外上传的版本。
+
 ```json
 {
     "success": true,
     "code": "OK",
-    "deleted": "song_a1b2c3d4.mp3"
+    "deleted": "song_a1b2c3d4.mp3",
+    "promoted": "alternate_b2c3d4e5.mp3"
 }
 ```
 
@@ -1347,14 +1366,15 @@ async uploadMusic(file, title, artist, lyrics) {
 
 **Vue 删除示例**:
 ```javascript
-async deleteMusic(filename) {
+async deleteMusic(filename, groupFilename) {
   const { data } = await axios.post(
     '/music/delete?secret=<ADMIN_SECRET>',
-    { filename }
+    groupFilename ? { filename, groupFilename } : { filename, single: true }
   );
-  if (data.success) {
-    this.songs = this.songs.filter(s => s.filename !== filename);
+  if (data.success || data.code === 'conflict') {
+    await this.fetchList();
   }
+  return data;
 }
 ```
 
