@@ -57,7 +57,8 @@ def _tag(milliseconds: int) -> str:
     return f"[{minutes:02d}:{seconds:02d}.{fraction:03d}]"
 
 
-def _convert_srt(source: str) -> str:
+def parse_srt_cues(source: str) -> dict[int, tuple[int, dict[str, None]]]:
+    """Group bilingual cues before applying any player-specific hold limits."""
     # Translation tracks may be separate blocks or lines inside a single block.
     cues: dict[int, tuple[int, dict[str, None]]] = {}
     for number, block in enumerate(re.split(r"\n[ \t]*\n", source.strip()), 1):
@@ -87,6 +88,11 @@ def _convert_srt(source: str) -> str:
 
     if not cues:
         raise ValueError("no timed lyrics found in SRT")
+    return cues
+
+
+def _convert_srt(source: str) -> str:
+    cues = parse_srt_cues(source)
     output = ["[tonks-srt:1]"]
     starts = sorted(cues)
     # Some LRC-to-SRT exporters fill every gap until the next line or song end.
@@ -105,11 +111,7 @@ def _convert_srt(source: str) -> str:
     return "\n".join(output)
 
 
-def normalize_lyrics(filename: str, raw: bytes) -> bytes:
-    """Return UTF-8 LRC bytes, or raise ValueError before the upload is saved."""
-    extension = Path(filename).suffix.lower()
-    if extension not in (".srt", ".lrc"):
-        raise ValueError("lyrics must be an .lrc or .srt file")
+def decode_lyrics(raw: bytes) -> str:
     if len(raw) > MAX_LYRICS_BYTES:
         raise ValueError("lyrics exceed the 2 MB limit")
     encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
@@ -119,6 +121,14 @@ def normalize_lyrics(filename: str, raw: bytes) -> bytes:
         raise ValueError("lyrics must be UTF-8 or UTF-16 with a BOM") from err
     if "\x00" in source:
         raise ValueError("invalid binary lyrics")
-    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def normalize_lyrics(filename: str, raw: bytes) -> bytes:
+    """Return UTF-8 LRC bytes, or raise ValueError before the upload is saved."""
+    extension = Path(filename).suffix.lower()
+    if extension not in (".srt", ".lrc"):
+        raise ValueError("lyrics must be an .lrc or .srt file")
+    source = decode_lyrics(raw)
     result = _convert_srt(source) if extension == ".srt" else _filter_lrc(source)
     return result.encode("utf-8")

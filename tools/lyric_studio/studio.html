@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src file:; img-src data:"
+    />
+    <title>听词 · 歌词校准台</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --paper: #151f27;
+        --ink: #ebf2ee;
+        --soft: #a3b4bd;
+        --rule: #2a3943;
+        --mint: #93ebcc;
+        --amber: #f0bd77;
+        font:
+          15px/1.55 'Segoe UI',
+          'Microsoft YaHei',
+          sans-serif;
+        color: var(--ink);
+        background: #0c141a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0 auto;
+        max-width: 1480px;
+        padding: 22px 3vw;
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(248px, 28%) minmax(0, 1fr);
+        gap: 22px;
+      }
+      header,
+      footer,
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      header {
+        padding: 0 0 18px;
+      }
+      footer {
+        padding: 12px 0;
+        font-size: 12px;
+        color: var(--soft);
+      }
+      .grow {
+        flex: 1;
+      }
+      h1 {
+        font-size: 18px;
+        letter-spacing: 2px;
+        margin: 0;
+      }
+      h2 {
+        font-size: clamp(23px, 2vw, 36px);
+        line-height: 1.18;
+        letter-spacing: -0.02em;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      small,
+      .muted {
+        color: var(--soft);
+      }
+      small {
+        font-size: 12px;
+      }
+      .mono,
+      time,
+      input {
+        font-family: Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .mark {
+        color: var(--mint);
+        width: 35px;
+      }
+      .box {
+        border: 1px solid var(--rule);
+        border-radius: 16px;
+        background: var(--paper);
+        overflow: hidden;
+      }
+      .panel {
+        padding: 20px 24px;
+      }
+      aside {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        max-height: calc(100vh - 145px);
+      }
+      button,
+      input {
+        padding: 8px 12px;
+        font: inherit;
+        color: inherit;
+        border: 1px solid #374955;
+        background: #1c2b35;
+        border-radius: 9px;
+      }
+      button {
+        cursor: pointer;
+        font-size: 14px;
+        line-height: 1.5;
+        transition: background 0.14s;
+      }
+      button:hover {
+        background: #2a3d48;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: auto;
+      }
+      button:focus-visible,
+      canvas:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--amber);
+        outline-offset: 1px;
+      }
+      button.primary {
+        background: var(--mint);
+        color: #122923;
+        border-color: transparent;
+        font-weight: 700;
+      }
+      button.primary:hover {
+        background: #b5f5de;
+      }
+      .tabs {
+        display: inline-flex;
+        background: #10181f;
+        border-radius: 9px;
+        padding: 3px;
+        gap: 2px;
+      }
+      .tabs button {
+        border: 0;
+        background: none;
+        color: var(--soft);
+        padding: 6px 12px;
+      }
+      .tabs button[aria-pressed='true'],
+      button[aria-pressed='true'] {
+        background: #28443f;
+        color: var(--mint);
+      }
+      #queue {
+        overflow: auto;
+        scrollbar-width: thin;
+        scrollbar-color: #465762 transparent;
+        padding: 0 8px 9px;
+      }
+      .filters {
+        display: flex;
+        padding: 14px;
+        gap: 6px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .filters button {
+        flex: 1;
+        padding: 6px 8px;
+        white-space: nowrap;
+      }
+      .lyric {
+        width: 100%;
+        text-align: left;
+        display: grid;
+        grid-template-columns: 49px 1fr 15px;
+        align-items: center;
+        gap: 6px;
+        background: transparent;
+        border: none;
+        padding: 12px 10px;
+        color: #ced9de;
+      }
+      .lyric time {
+        font-size: 13px;
+        color: var(--soft);
+      }
+      .lyric span {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .lyric i {
+        color: var(--amber);
+        text-align: center;
+        font-style: normal;
+      }
+      .lyric[aria-current='true'] {
+        background: #223d39;
+        color: var(--mint);
+      }
+      .lyric[aria-current='true'] time {
+        color: inherit;
+      }
+      #stats {
+        margin: 5px 0 0;
+        display: block;
+      }
+      #clock {
+        color: var(--mint);
+        font-size: 19px;
+      }
+      .line {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        min-height: 105px;
+        margin: 12px 0 2px;
+        overflow-wrap: anywhere;
+      }
+      #text {
+        font-size: clamp(20px, 1.8vw, 28px);
+        font-weight: 600;
+      }
+      #sub {
+        font-size: 15px;
+        color: #bdccd4;
+      }
+      #flags {
+        font-size: 13px;
+        color: var(--amber);
+      }
+      #detail {
+        display: block;
+        cursor: crosshair;
+        touch-action: none;
+        width: 100%;
+        height: 210px;
+        border-radius: 10px;
+        background: #101921;
+      }
+      #legend {
+        font-size: 12px;
+        padding-bottom: 7px;
+      }
+      .green {
+        color: var(--mint);
+      }
+      .gold {
+        color: var(--amber);
+      }
+      .bar {
+        margin-top: 14px;
+        gap: 8px;
+      }
+      #readout {
+        color: var(--soft);
+        font-size: 13px;
+        padding: 12px 0;
+        border-bottom: 1px solid var(--rule);
+        line-height: 1.9;
+      }
+      .timefield {
+        display: inline-flex;
+        gap: 2px;
+        align-items: center;
+      }
+      .timefield button {
+        padding: 6px 9px;
+      }
+      .timefield input {
+        width: 93px;
+        font:
+          15px Consolas,
+          monospace;
+        background: #0e1921;
+        text-align: center;
+        padding: 9px 5px;
+      }
+      .timefield span {
+        color: var(--soft);
+        font-size: 13px;
+        margin-right: 5px;
+      }
+      .timefield input::-webkit-inner-spin-button {
+        appearance: none;
+      }
+      #extra {
+        color: #cbd7de;
+        font-size: 13px;
+      }
+      #extra > div {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin: 7px 0;
+      }
+      #extra button {
+        font-size: 12px;
+        padding: 3px 9px;
+      }
+      #extra label {
+        cursor: pointer;
+      }
+      input[type='checkbox'] {
+        accent-color: var(--mint);
+        vertical-align: middle;
+      }
+      .download {
+        padding-top: 14px;
+        border-top: 1px solid var(--rule);
+      }
+      #msg {
+        color: var(--amber);
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      #msg:not(:empty) {
+        margin-top: 8px;
+      }
+      @media (max-height: 910px) and (min-width: 801px) {
+        body {
+          padding-top: 12px;
+        }
+        .line {
+          min-height: 75px;
+        }
+        #detail {
+          height: 164px;
+        }
+        .panel {
+          padding: 15px 20px;
+        }
+        .bar {
+          margin-top: 10px;
+        }
+        #readout {
+          padding: 7px 0;
+        }
+        header {
+          padding-bottom: 12px;
+        }
+        aside {
+          max-height: calc(100vh - 90px);
+        }
+      }
+      @media (max-width: 900px) {
+        body {
+          padding: 15px;
+        }
+        main {
+          grid-template-columns: 1fr;
+          gap: 12px;
+        }
+        aside {
+          order: 2;
+          max-height: 360px;
+        }
+        .panel {
+          padding: 15px;
+        }
+        #detail {
+          height: 160px;
+        }
+        .line {
+          min-height: 80px;
+        }
+        .grow {
+          min-width: 6px;
+        }
+        #keys {
+          display: none;
+        }
+        #readout {
+          font-size: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <svg
+        class="mark"
+        viewBox="0 0 36 36"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="3"
+        stroke-linecap="round"
+        aria-hidden="true"
+      >
+        <path d="M3 14v8m6-14v20m6-24v28m6-20v12m6-17v22m6-15v8" />
+      </svg>
+      <h1>听词</h1>
+      <small>歌词校准台</small><span class="grow"></span><button id="load">导入进度</button
+      ><input hidden type="file" id="file" accept=".json" /><button id="save">保存进度</button>
+    </header>
+    <main>
+      <aside class="box">
+        <div class="filters">
+          <button id="all">全部</button><button id="pending">待听</button
+          ><button id="changed">有调整</button>
+        </div>
+        <div id="queue"></div>
+      </aside>
+      <section class="box panel">
+        <div class="row">
+          <div class="grow">
+            <h2 id="title"></h2>
+            <small id="stats"></small>
+          </div>
+          <div class="tabs"><button id="lead">主唱</button><button id="mix">成品</button></div>
+        </div>
+        <div class="line">
+          <div id="text"></div>
+          <div id="sub"></div>
+          <div id="flags"></div>
+        </div>
+        <div id="legend" class="row">
+          <span class="green">━ 主唱</span><span class="muted">━ 成品</span
+          ><span class="gold">┆ 文本对齐建议</span><span class="grow"></span
+          ><small>拖动两端调整选区</small>
+        </div>
+        <canvas id="detail" aria-label="局部波形，点击定位或拖动起止线"></canvas>
+        <div class="row bar">
+          <button id="play" class="primary">▶ 试听</button><button id="tail">听句尾</button
+          ><button id="loop" aria-pressed="false">循环</button><span class="grow"></span
+          ><time id="clock"></time>
+        </div>
+        <div id="readout"></div>
+        <div id="bounds" class="row bar"></div>
+        <div id="extra"></div>
+        <div class="row bar">
+          <button id="prev">← 上句</button><button id="next">下句 →</button
+          ><button id="reset">还原建议</button><span class="grow"></span
+          ><button class="primary" id="confirm">确认并继续</button>
+        </div>
+        <div class="row bar download">
+          <small class="grow" id="count"></small><button id="srt">导出 SRT</button
+          ><button id="lrc">LRC</button><button id="mouth">口型 BIN</button>
+        </div>
+        <div role="status" id="msg"></div>
+      </section>
+    </main>
+    <footer>
+      <span>仅限本地试听 · 请勿传播</span><span class="grow"></span
+      ><span id="keys">空格播放或暂停　← → 切句　Enter 确认　调整步长 50 ms</span>
+    </footer>
+    <script type="application/json" id="data">
+      /*DATA*/
+    </script>
+    <script>
+      /*SCRIPT*/
+    </script>
+  </body>
+</html>
