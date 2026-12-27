@@ -127,6 +127,23 @@ class MusicLipSyncTests(unittest.TestCase):
             with self.client.get(url) as response:
                 self.assertEqual(response.get_data(), raw)
 
+    def test_new_song_first_but_versions_do_not_move_the_parent(self):
+        first = self.upload("one.mp3")
+        second = self.upload("two.mp3")
+        self.assertEqual(self.cache.names(), [second, first])
+        self.client.post("/music/reorder?secret=music-test", json={"order": [first, second]})
+        alt = self.recording("second singer", second)
+        third = self.upload("three.mp3")
+        sibling = self.recording("third singer", second)
+        tracks = self.client.get("/music/list").get_json()["music"]
+        self.assertEqual([r["filename"] for r in tracks if not r.get("versionOf")], [third, first, second])
+        self.assertEqual([r["filename"] for r in tracks if r.get("versionOf") == second], [alt, sibling])
+        # A stale tab only knows the first two originals.
+        self.client.post("/music/reorder?secret=music-test", json={"order": [second, first, first, "gone"]})
+        self.assertEqual(self.cache.names(), [third, second, first, alt, sibling])
+        bad = self.client.post("/music/reorder?secret=music-test", json={"order": [None]})
+        self.assertFalse(bad.get_json().get("success"))
+
     def test_versions_have_independent_media_and_guard_parent(self):
         parent = self.upload()
         def add(target, singer):
@@ -293,7 +310,7 @@ class MusicLipSyncTests(unittest.TestCase):
         for group, name in [(base, other), (other, alt), (None, alt), ("", alt), (base, orphan.name),
                             (base, "../" + alt), (base, None), (base, base + ".lrc")]:
             self.assertFalse(self.delete_version(group, name)["success"])
-        self.assertEqual(self.cache.names(), [base, other, alt])
+        self.assertEqual(self.cache.names(), [other, base, alt])
         self.assertTrue(orphan.is_file())
         unrelated = self.cache.music / (alt + ".cover-sample.mp3")
         unrelated.write_bytes(b"other")
@@ -302,10 +319,62 @@ class MusicLipSyncTests(unittest.TestCase):
         self.assertIsNone(result["promoted"])
         self.assertTrue(unrelated.is_file())
         self.assertFalse(self.delete_version(base, base)["success"])
-        self.assertEqual(self.cache.names(), [base, other])
+        self.assertEqual(self.cache.names(), [other, base])
         for suffix in ("", ".lrc", ".cover.png"):
             self.assertTrue((self.cache.music / (base + suffix)).is_file())
             self.assertFalse((self.cache.music / (alt + suffix)).exists())
+
+    def test_bundled_cover_overrides_are_scoped_and_rollback_safe(self):
+        primary, other = "a.mp3", "b.mp3"
+        catalogue = {key: {"voice": "artist"} for key in (primary, other)}
+        config = patch("sleepy_app.media.service.BUNDLED", catalogue)
+        config.start()
+        self.addCleanup(config.stop)
+        runtime = self.client.application.extensions["sleepy_runtime"]
+        runtime.d.dset("music_files", [{"filename": f, "title": f, "artist": "A"} for f in catalogue])
+        alt = self.recording("alt", primary)
+        def put(target, data=b"art", login=True, name="cover.webp"):
+            return self.client.post("/music/cover/upload",
+                headers={"X-Admin-Secret": "music-test"} if login else {},
+                data={**target, "cover": (io.BytesIO(data), name)}).get_json()
+        def get(url):
+            with self.client.get(url) as result:
+                self.assertEqual(result.status_code, 200)
+                return result.get_data()
+
+        dest = {"groupFilename": primary, "performanceId": "voice"}
+        self.assertFalse(put(dest, login=False)["success"])
+        for wrong in ({**dest, "performanceId": "missing"}, {"groupFilename": primary},
+                      {**dest, "filename": primary}, {**dest, "groupFilename": alt},
+                      {"filename": "../a.mp3"}, {"filename": primary, "performanceId": ""}):
+            self.assertFalse(put(wrong)["success"])
+        base = put({"filename": primary}, b"base")
+        child = put({"filename": alt}, b"upload")
+        first = put(dest, b"first")
+        self.assertEqual(get(first["coverUrl"]), b"first")
+        with self.client.get("/music/cover/b.mp3?performanceId=voice") as response:
+            self.assertEqual(response.status_code, 404)
+        with self.client.get("/music/cover/a.mp3?performanceId=other") as response:
+            self.assertEqual(response.status_code, 404)
+        other_cover = put({**dest, "groupFilename": other}, b"other")
+        second = put(dest, b"second", name="cover.png")
+        self.assertEqual(get(base["coverUrl"]), b"base")
+        self.assertEqual(get(child["coverUrl"]), b"upload")
+        self.assertEqual(get(other_cover["coverUrl"]), b"other")
+        self.assertEqual(get(second["coverUrl"]), b"second")
+        items = self.client.get("/music/list").get_json()["music"]
+        self.assertEqual(items[0]["performanceCoverVersions"], {"voice": second["coverVersion"]})
+        self.assertNotIn("_performanceCovers", items[0])
+        self.assertNotIn("performanceCoverVersions", items[2])
+        originals = set(self.cache.music.iterdir())
+        self.assertFalse(put(dest, b"")["success"])
+        self.assertFalse(put(dest, name="fake.html")["success"])
+        with patch.object(runtime.d, "dset", side_effect=OSError("test write failed")):
+            self.assertFalse(put(dest, b"failed")["success"])
+        self.assertEqual(set(self.cache.music.iterdir()), originals)
+        self.assertEqual(get(second["coverUrl"]), b"second")
+        self.assertTrue(self.delete_version(primary, alt)["success"])
+        self.assertFalse(list(self.cache.music.glob(alt + ".cover*")))
 
     def test_bundled_originals_protected_but_uploaded_versions_removable(self):
         for base in ["ECLIPSE_4a41e344.mp3", "xiaoban_de7cfddb.mp3"]:
@@ -396,7 +465,9 @@ class MusicLipSyncTests(unittest.TestCase):
 
     @patch.object(lipsync, "generate", side_effect=[ValueError("broken"), b"second", b"first", OSError()])
     def test_failure_does_not_block_queue_retry_survives_restart(self, generate):
-        first, second = self.upload(), self.upload("B.mp3")
+        second = self.upload("B.mp3")
+        first = self.upload()  # newest song is first in the analysis queue
+        self.assertEqual(self.cache.names(), [first, second])
         self.assertEqual(self.cache.sync(), 1)
         self.assertEqual(self.cache.read(second)[1], b"second")
         restarted = lipsync.LipSync(self.cache.music, self.cache.data_file)

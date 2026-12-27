@@ -1,5 +1,8 @@
 """media/service business operations and HTTP handlers. State is application-scoped."""
+import json
 import os
+from pathlib import Path
+import re
 import sleepy_app.common.responses as u
 from flask import Response, redirect, request, send_from_directory
 from sleepy_app.media.lipsync import LipSync
@@ -8,9 +11,9 @@ from sleepy_app.media.lyrics import MAX_LYRICS_BYTES, normalize_lyrics
 from werkzeug.utils import secure_filename
 import uuid
 
-# Keep in sync with tonks-home/src/lib/performances.ts. Its bundled recordings
-# rely on the original file's playlist entry and lyrics.
-BUNDLED_ORIGINALS = {'ECLIPSE_4a41e344.mp3', 'xiaoban_de7cfddb.mp3'}
+# Generated from the static assets manifest by scripts/sync_bundled_music.py.
+# Uploaded versions have separate playlist entries and need no registration.
+BUNDLED = json.loads(Path(__file__).with_name('bundled_music.json').read_text(encoding='utf-8'))
 
 
 def _without_version(tracks, group, filename):
@@ -79,9 +82,17 @@ class MediaService:
             item['lipSyncVersion'], item['durationSeconds'] = metadata.get(fname, (None, None))
             item['hasLipSync'] = fname in metadata
             cover_name = os.path.basename(m.get('cover', ''))
-            item['hasCover'] = bool(cover_name) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, cover_name))
+            item['coverVersion'] = self._cover_version(cover_name)
+            item['hasCover'] = item['coverVersion'] is not None
             item['coverUrl'] = f'/music/cover/{fname}' if item['hasCover'] else None
-            item['coverVersion'] = os.stat(os.path.join(self.runtime.MUSIC_DIR, cover_name)).st_mtime_ns if item['hasCover'] else None
+            overrides = item.pop('_performanceCovers', {})
+            versions = {}
+            for key in BUNDLED.get(fname, {}):
+                version = self._cover_version(overrides.get(key))
+                if version is not None:
+                    versions[key] = version
+            if versions:
+                item['performanceCoverVersions'] = versions
             result.append(item)
         return u.format_dict({'success': True, 'music': result})
 
@@ -140,8 +151,16 @@ class MediaService:
         return send_from_directory(self.runtime.MUSIC_DIR, lrc_name, mimetype='text/plain', conditional=True)
 
 
-    def save_music_cover(self, cover_file, music_filename):
-        """Validate and store one cover, returning its deterministic file name."""
+    def _cover_version(self, name):
+        if not name:
+            return None
+        try:
+            return os.stat(os.path.join(self.runtime.MUSIC_DIR, os.path.basename(name))).st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    def save_music_cover(self, cover_file, music_filename, *, replacing=False):
+        """A replacement gets its own name until the playlist update commits."""
         ext = os.path.splitext(cover_file.filename or '')[1].lower()
         if ext not in self.runtime.ALLOWED_COVER_EXTENSIONS:
             raise ValueError(
@@ -153,22 +172,39 @@ class MediaService:
         if not payload:
             raise ValueError('cover image is empty')
         safe_music_name = os.path.basename(music_filename)
-        cover_name = f'{safe_music_name}.cover{ext}'
-        with open(os.path.join(self.runtime.MUSIC_DIR, cover_name), 'wb') as target:
-            target.write(payload)
+        tag = '-' + uuid.uuid4().hex if replacing else ''
+        cover_name = f'{safe_music_name}.cover{tag}{ext}'
+        path = Path(self.runtime.MUSIC_DIR, cover_name)
+        with path.open('xb') as target:
+            try:
+                target.write(payload)
+            except OSError:
+                target.close()
+                path.unlink(missing_ok=True)
+                raise
         return cover_name
 
 
-    def remove_music_cover_files(self, music_filename, keep=None):
-        """Remove covers for one track, optionally preserving the freshly written file."""
+    def _remove_cover(self, filename, name):
+        # Never delete a shared legacy asset or another recording's image.
+        if not name:
+            return
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in self.runtime.ALLOWED_COVER_EXTENSIONS:
+            return
+        if not re.fullmatch(re.escape(filename) + r'\.cover(?:-[0-9a-f]{32})?', stem):
+            return
+        try:
+            Path(self.runtime.MUSIC_DIR, name).unlink(missing_ok=True)
+        except OSError as exc:
+            u.warning(f'Could not clean up an unused music cover: {exc}')
+
+    def remove_music_cover_files(self, music_filename):
+        """Clean up the initial cover and all replacements on song removal."""
         prefix = f'{os.path.basename(music_filename)}.cover'
         for name in os.listdir(self.runtime.MUSIC_DIR):
-            stem, ext = os.path.splitext(name)
-            if stem == prefix and ext.lower() in self.runtime.ALLOWED_COVER_EXTENSIONS and name != keep:
-                try:
-                    os.remove(os.path.join(self.runtime.MUSIC_DIR, name))
-                except FileNotFoundError:
-                    pass
+            if name.startswith(prefix):
+                self._remove_cover(music_filename, name)
 
 
     def music_cover(self, filename):
@@ -176,9 +212,17 @@ class MediaService:
         safe_name = os.path.basename(filename)
         self.runtime.d.load()
         entry = next((m for m in self.runtime.d.data.get('music_files', []) if m.get('filename') == safe_name), None)
-        cover_name = os.path.basename(entry.get('cover', '')) if entry else ''
+        performance = request.args.get('performanceId')
+        if performance is not None:
+            if performance not in BUNDLED.get(safe_name, {}):
+                return self.runtime.common_security.reterr(code='not found', message='unknown performance'), 404
+            name = entry.get('_performanceCovers', {}).get(performance) if entry else None
+        else:
+            name = entry.get('cover') if entry else None
+        cover_name = os.path.basename(name or '')
         if not cover_name or not os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, cover_name)):
-            return self.runtime.common_security.reterr(code='not found', message=f'cover not found: {safe_name}')
+            missing = self.runtime.common_security.reterr(code='not found', message=f'cover not found: {safe_name}')
+            return (missing, 404) if performance is not None else missing
         return send_from_directory(self.runtime.MUSIC_DIR, cover_name, conditional=True)
 
 
@@ -187,10 +231,19 @@ class MediaService:
         auth_err = self.runtime.common_security.require_admin()
         if auth_err:
             return auth_err
-        safe_name = os.path.basename(request.form.get('filename', ''))
+        form = request.form
+        performance = form.get('performanceId')
+        if 'groupFilename' in form or performance is not None:
+            safe_name = form.get('groupFilename', '')
+            if ('filename' in form or len(form.getlist('groupFilename')) != 1
+                    or len(form.getlist('performanceId')) != 1
+                    or performance not in BUNDLED.get(safe_name, {})):
+                return self.runtime.common_security.reterr(code='bad request', message='invalid performance')
+        else:
+            safe_name = form.get('filename', '')
+            if not safe_name or len(form.getlist('filename')) != 1 or any(c in safe_name for c in '/\\:\0'):
+                return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
         cover_file = request.files.get('cover')
-        if not safe_name:
-            return self.runtime.common_security.reterr(code='bad request', message='filename is required')
         if not cover_file or not cover_file.filename:
             return self.runtime.common_security.reterr(code='bad request', message='cover is required')
 
@@ -201,23 +254,38 @@ class MediaService:
             if entry is None:
                 return self.runtime.common_security.reterr(code='not found', message=f'music file not found in list: {safe_name}')
             try:
-                cover_name = self.save_music_cover(cover_file, safe_name)
+                cover_name = self.save_music_cover(cover_file, safe_name, replacing=True)
             except ValueError as exc:
                 return self.runtime.common_security.reterr(code='bad request', message=str(exc))
             except Exception as exc:
                 u.error(f'Cover save failed: {exc}')
                 return self.runtime.common_security.reterr(code='server error', message='failed to save cover')
-            self.remove_music_cover_files(safe_name, keep=cover_name)
-            entry['cover'] = cover_name
-            self.runtime.d.dset('music_files', music_files)
+            updated = dict(entry)
+            if performance is None:
+                previous = entry.get('cover')
+                updated['cover'] = cover_name
+                url = f'/music/cover/{safe_name}'
+            else:
+                covers = entry.get('_performanceCovers', {})
+                previous = covers.get(performance)
+                updated['_performanceCovers'] = {**covers, performance: cover_name}
+                url = f'/music/cover/{safe_name}?performanceId={performance}'
+            try:
+                stamp = os.stat(os.path.join(self.runtime.MUSIC_DIR, cover_name)).st_mtime_ns
+                self.runtime.d.dset('music_files', [updated if m is entry else m for m in music_files])
+            except OSError as exc:
+                self._remove_cover(safe_name, cover_name)
+                u.error(f'Cover metadata update failed: {exc}')
+                return self.runtime.common_security.reterr(code='server error', message='failed to save cover')
+            self._remove_cover(safe_name, previous)
 
         return u.format_dict({
             'success': True,
             'code': 'OK',
             'filename': safe_name,
             'hasCover': True,
-            'coverUrl': f'/music/cover/{safe_name}',
-            'coverVersion': os.stat(os.path.join(self.runtime.MUSIC_DIR, cover_name)).st_mtime_ns,
+            'coverUrl': url,
+            'coverVersion': stamp,
         })
 
 
@@ -233,7 +301,7 @@ class MediaService:
         parent = request.form.get('versionOf', '').strip()
         if parent and not request.form.get('artist', '').strip():
             return self.runtime.common_security.reterr(code='bad request', message='artist is required for a version')
-        if parent in BUNDLED_ORIGINALS and request.form.get('artist', '').strip() == '七草日花':
+        if parent and request.form.get('artist', '').strip() in BUNDLED.get(parent, {}).values():
             return self.runtime.common_security.reterr(code='bad request', message='duplicate bundled singer')
         ai_flag = request.form.get('isAiCover', 'false')
         if ai_flag not in ('true', 'false'):
@@ -336,7 +404,12 @@ class MediaService:
                 new_entry['versionOf'] = parent
             if cover_name:
                 new_entry['cover'] = cover_name
-            music_files.append(new_entry)
+            # The newest song gets slot 01. Extra recordings retain the
+            # existing queue slot and their upload order within the group.
+            if parent:
+                music_files.append(new_entry)
+            else:
+                music_files.insert(0, new_entry)
             self.runtime.d.dset('music_files', music_files)
 
         has_lyrics = lyrics is not None
@@ -383,7 +456,7 @@ class MediaService:
             return self.runtime.common_security.reterr(code='bad request', message='filename is required')
         if safe_name in ('.', '..') or any(c in safe_name for c in '/\\:\0'):
             return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
-        if safe_name in BUNDLED_ORIGINALS:
+        if safe_name in BUNDLED:
             return self.runtime.common_security.reterr(code='bad request', message='original required by bundled version')
         group = body.get('groupFilename')
         if 'groupFilename' in body and (not isinstance(group, str) or not group):
@@ -464,23 +537,17 @@ class MediaService:
             return self.runtime.common_security.reterr(code='bad request', message='expected JSON object')
 
         order = body.get('order', [])
-        if not isinstance(order, list):
+        if not isinstance(order, list) or not all(isinstance(name, str) for name in order):
             return self.runtime.common_security.reterr(code='bad request', message='order must be a list of filenames')
 
         with self.runtime.write_lock:
             self.runtime.d.load()
             music_files = self.runtime.d.data.get('music_files', [])
             by_name = {m.get('filename'): m for m in music_files}
-            new_list = []
-            added = set()
-            for f in order:
-                if f in by_name and f not in added:
-                    new_list.append(by_name[f])
-                    added.add(f)  # 去重：order 内重复的 filename 只取一次
-            # 补上 order 未包含的条目（防止漏传导致丢歌）
-            for m in music_files:
-                if m.get('filename') not in added:
-                    new_list.append(m)
+            # 只交换请求中已有的歌曲，保留并发上传的新歌和未列出的版本所在位置。
+            selected = dict.fromkeys(name for name in order if name in by_name)
+            requested = iter(by_name[name] for name in selected)
+            new_list = [next(requested) if m.get('filename') in selected else m for m in music_files]
             self.runtime.d.dset('music_files', new_list)
 
         u.info(f'Music reordered: {len(new_list)} tracks')
