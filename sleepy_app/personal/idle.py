@@ -30,10 +30,14 @@ EMOTIONS = ('neutral', 'happy', 'surprised', 'shy', 'annoyed', 'sad', 'curious',
 NICHIKA_STICKERS = {item['id']: item['meaning'] for item in choices('nichika')}
 CUE_PROMPT = (
     '日花有台词时，在同一对象末尾增加 "cues":{"nichika":{"emotion":"神态名","intensity":1}}，'
-    '根据她说这句话时的心情填值，勿把标签写进台词。'
+    '这里填写开口时的心情，勿把标签写进台词。'
     'emotion 选 ' + '、'.join(EMOTIONS) + '，符合语气即可，不必总是笑。'
     'intensity 为整数，平时 1，情绪明显才用 2。'
-    '大多数时候省略 emoji_id，仅在句末值得配图时在 cues.nichika 里加上 emoji_id。'
+    '只有日花这句本身有明确的情绪转折才在 cues.nichika 中加 changes，平常省略，不要刻意写转折。'
+    '例如先嘴硬后笑，可加 "changes":[{"after":"才没有在等你，","emotion":"happy","intensity":1}]。'
+    'after 逐字复制日花台词中只出现一次的上一分句末尾，含断句标点，2 至 24 字，下一分句才换表情。'
+    '每段至少 6 字，整句不足 24 字最多转一次，较长时最多两次。'
+    '大多数时候省略 emoji_id，仅在句末值得配图时在 cues.nichika 里加上与最后情绪一致的 emoji_id。'
     '可用编号及含义为 ' + '，'.join(f'{key}（{value}）' for key, value in NICHIKA_STICKERS.items())
 )
 
@@ -61,18 +65,62 @@ def generate(service, title, kind):
         {'role': 'system', 'content': '\n'.join((safety, PROMPT, CUE_PROMPT))},
         {'role': 'user', 'content': json.dumps({'title': title, 'type': kind, 'sources': sources}, ensure_ascii=False)},
     ]
-    raw = service.provider.chat(messages, tools=None, temperature=0.5)['content']
+    raw = service.provider.chat(messages, tools=None, temperature=0.5,
+                                max_tokens=service.config.shared_output_tokens)['content']
     return parse_shared_lines(raw)
 
 
-def _nichika_cue(cues):
-    cue = cues.get('nichika') if isinstance(cues, dict) else None
+def _mood(cue):
     if not isinstance(cue, dict) or cue.get('emotion') not in EMOTIONS:
         return None
     level = cue.get('intensity')
     if type(level) is not int or level not in (1, 2):
         return None
-    clean = {'emotion': cue['emotion'], 'intensity': level}
+    return {'emotion': cue['emotion'], 'intensity': level}
+
+
+BREAKS = '，,。.!！?？…；;：:'
+
+
+def _changes(line, initial, changes):
+    """Anchor each mood to a pause in the displayed text, never to model-supplied timings."""
+    if not isinstance(changes, list) or len(changes) > 2:
+        return []
+    result = []
+    last = 0
+    emotion = initial
+    for change in changes:
+        mood = _mood(change)
+        if not mood or mood['emotion'] == emotion:
+            continue
+        anchor = change.get('after')
+        if not isinstance(anchor, str) or not 2 <= len(anchor) <= 24:
+            continue
+        # sanitize_reply converts questions to statements before sending them to the client.
+        if anchor not in line:
+            anchor = anchor.replace('？', '。').replace('?', '。')
+        if anchor != anchor.strip() or anchor[-1] not in BREAKS or not any(c.isalnum() for c in anchor):
+            continue
+        start = line.find(anchor)
+        end = start + len(anchor)
+        if start < last or start != line.rfind(anchor):
+            continue
+        if end - last < 6 or len(line) - end < 6 or line[end] in BREAKS:
+            continue
+        result.append({'after': anchor, **mood})
+        last, emotion = end, mood['emotion']
+        if len(line) < 24:
+            break
+    return result
+
+
+def _nichika_cue(cues, line):
+    cue = cues.get('nichika') if isinstance(cues, dict) else None
+    clean = _mood(cue)
+    if not clean or not isinstance(line, str):
+        return None
+    if changes := _changes(line, clean['emotion'], cue.get('changes')):
+        clean['changes'] = changes
     sticker = cue.get('emoji_id')
     if isinstance(sticker, str) and sticker in NICHIKA_STICKERS:
         clean['emoji_id'] = sticker
@@ -83,7 +131,7 @@ def shared_fields(record):
     """Keep the flat cache readable by older workers and lines text-only in the API."""
     lines = {pet: record[pet] for pet in PETS if pet in record}
     fields = {'lines': lines}
-    if 'nichika' in lines and (cue := _nichika_cue(record.get('cues'))):
+    if cue := _nichika_cue(record.get('cues'), lines.get('nichika')):
         fields['cues'] = {'nichika': cue}
     return fields
 
@@ -106,7 +154,7 @@ def parse_shared_lines(raw, *, for_diary=False):
             lines[pet] = clean
     if 'static' not in lines or 'live2d' not in lines:
         return None
-    if 'nichika' in lines and (cue := _nichika_cue(replies.get('cues'))):
+    if cue := _nichika_cue(replies.get('cues'), lines.get('nichika')):
         lines['cues'] = {'nichika': cue}
     return lines
 

@@ -76,7 +76,8 @@ def _generate(service, pages, today):
         {'role': 'system', 'content': '\n\n'.join(instructions)},
         {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)},
     ]
-    raw = service.provider.chat(messages, tools=None, temperature=.85)['content']
+    raw = service.provider.chat(messages, tools=None, temperature=.85,
+                                max_tokens=service.config.shared_output_tokens)['content']
     return parse_shared_lines(raw, for_diary=True)
 
 

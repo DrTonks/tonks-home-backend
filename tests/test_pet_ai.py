@@ -89,6 +89,14 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(configured.model, "deepseek-flash")
         self.assertFalse(configured.thinking_enabled)
 
+    def test_three_voice_default_leaves_solo_limits_and_explicit_caps_intact(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            defaults = PetAIConfig.from_env()
+            self.assertEqual((defaults.max_output_tokens, defaults.shared_output_tokens), (180, 320))
+            os.environ["SLEEPY_AI_MAX_TOKENS"] = "144"
+            custom = PetAIConfig.from_env()
+            self.assertEqual((custom.max_output_tokens, custom.shared_output_tokens), (144, 144))
+
     def test_direct_deepseek_payload_disables_thinking_but_keeps_tools(self):
         configured = config(
             endpoint="https://api.deepseek.com/chat/completions",

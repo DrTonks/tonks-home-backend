@@ -75,6 +75,23 @@ class IdleTests(unittest.TestCase):
                 self.assertEqual(self.ai.search.search.call_count, i)
                 self.store.delete(row['id'])
 
+    def test_recommendation_change_anchors_in_its_line_and_shares_one_generation(self):
+        self.add()
+        path = '/pet/idle/' + self.index()['topics'][0]
+        cue = {'emotion': 'curious', 'intensity': 1, 'changes': [
+            {'after': '有点难唱，', 'emotion': 'happy', 'intensity': 1},
+        ]}
+        self.ai.config.shared_output_tokens = 160
+        self.ai.provider.chat.return_value = {'content': json.dumps({**LINES, 'cues': {'nichika': cue}})}
+        for _ in range(2):
+            self.assertEqual(self.client.post(path).json, {
+                'title': '小半', 'lines': LINES, 'cues': {'nichika': cue},
+            })
+        self.ai.provider.chat.assert_called_once()
+        self.ai.search.search.assert_called_once()
+        self.assertEqual(self.ai.provider.chat.call_args.kwargs['max_tokens'], 160)
+        self.assertIn('changes', self.ai.provider.chat.call_args.args[0][0]['content'])
+
     def test_existing_pair_does_not_trigger_an_extra_search_or_chat(self):
         self.add()
         path = '/pet/idle/' + self.index()['topics'][0]

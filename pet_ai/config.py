@@ -49,6 +49,7 @@ class PetAIConfig:
     search_cache_ttl_seconds: int = 21600
     search_cache_max_entries: int = 1024
     search_db_path: str = field(default_factory=_search_db_path)
+    shared_output_tokens: int | None = None
 
     @property
     def official_endpoint(self) -> bool:
@@ -80,6 +81,8 @@ class PetAIConfig:
             model=os.environ.get("SLEEPY_AI_MODEL", "deepseek-flash").strip(),
             timeout_seconds=_int_env("SLEEPY_AI_TIMEOUT", 12, 3, 30),
             max_output_tokens=_int_env("SLEEPY_AI_MAX_TOKENS", 180, 64, 512),
+            # Three voices plus optional expression changes share one JSON answer.
+            shared_output_tokens=_int_env("SLEEPY_AI_MAX_TOKENS", 320, 64, 512),
             search_enabled=_bool_env("SLEEPY_AI_SEARCH_ENABLED", True),
             minute_limit=_int_env("SLEEPY_AI_MINUTE_LIMIT", 4, 1, 60),
             daily_ip_limit=_int_env("SLEEPY_AI_DAILY_IP_LIMIT", 40, 1, 1000),

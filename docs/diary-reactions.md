@@ -14,12 +14,28 @@
 
 ~~~json
 {
-  "lines": {"static": "…", "live2d": "…", "nichika": "…"},
-  "cues": {"nichika": {"emotion": "wry", "intensity": 1, "emoji_id": "n_flat"}}
+  "lines": {"static": "…", "live2d": "…", "nichika": "嘴上说着还好，写到结尾却藏不住开心呢。"},
+  "cues": {
+    "nichika": {
+      "emotion": "wry",
+      "intensity": 1,
+      "changes": [{"after": "说着还好，", "emotion": "happy", "intensity": 1}],
+      "emoji_id": "n_cheer"
+    }
+  }
 }
 ~~~
 
 只有日花的台词有效时才返回 `cues.nichika`。`emotion` 取 `neutral`、`happy`、`surprised`、`shy`、`annoyed`、`sad`、`curious` 或 `wry`。`intensity` 取整数 1（轻微）或 2（明显）。任一字段无效时只丢弃神态和配图。`emoji_id` 可省略，服务端只接受 `pet_ai/reactions.json` 中日花可用的编号，编号无效时仍保留神态。前端负责决定何时过渡、是否配图以及何时中止。
+
+### 按文本同步神态
+
+顶层神态用于开口时。只有语气出现明显转折，模型才在同一次回答中附上可选的 `changes`。上例中，打出“说着还好，”的逗号后，日花从无奈转为高兴。推荐消息只在 `lines.nichika` 中定位，加上作品名等前缀后，显示位置要随之调整。
+
+- 每条变化只保留 `after`、`emotion` 和 `intensity`，后两个字段沿用开口神态的校验。表情包留到整句结束，模型不控制动画、资源、延时或播放速度。
+- `after` 是清洗后原句中唯一出现的连续片段，含末尾断句标点，共 2 至 24 个 Unicode 码点。末尾可以是中英文逗号、句号、问号、叹号、分号、冒号或省略号。正文清洗把问号转成句号时，同步核对相应文本。连续断句符号只在最后一个符号后切换。
+- 按文字顺序生效，每段至少 6 字。全句少于 24 字最多转一次，更长的句子最多两次。数组超过两项就整体忽略。单项不合规、片段重叠、找不到位置或情绪与上段相同时跳过该项，保留台词和其他合法神态。
+- 老缓存可继续使用。新增字段不触发额外推理。单人回复默认上限 180 tokens，三人共享的短评 JSON 默认上限 320 tokens。若已显式设置 `SLEEPY_AI_MAX_TOKENS` 则两者使用指定值，过短可能使回复不完整。
 
 ## 运维
 

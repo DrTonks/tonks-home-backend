@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from sleepy_app.app import create_app
 from sleepy_app.personal import diary
+from sleepy_app.personal.idle import parse_shared_lines, shared_fields
 from pet_ai.rate_limit import RateLimitExceeded
 
 LINES = {'static': '那段留白，倒是很有意思。', 'live2d': '今天的结尾有点可爱哦！',
@@ -85,6 +86,59 @@ class DiaryReactionTests(unittest.TestCase):
         self.save(DAY, '换了一篇日记')
         self.ai.provider.chat.return_value = {'content': json.dumps(LINES)}
         self.assertEqual(self.ask(revision=2).json, {'lines': LINES})
+
+    def test_two_turns_match_only_the_final_line_and_survive_cache_reads(self):
+        lines = {**LINES, 'nichika': '怎么又练到这么晚。可这句确实好听，今天也辛苦啦。'}
+        self.assertEqual(len(lines['nichika']), 24)
+        first = {'after': '这么晚。', 'emotion': 'surprised', 'intensity': 1}
+        last = {'after': '好听，', 'emotion': 'happy', 'intensity': 2}
+        base = {'emotion': 'annoyed', 'intensity': 1, 'emoji_id': 'n_cheer'}
+        cue = {**base, 'changes': [
+            {**first, 'after': '这么晚？', 'asset': 'unsafe', 'emoji_id': 'n_angry'},
+            {**last, 'ms': 123},
+        ]}
+        payload = {**lines, 'nichika': '日花：' + lines['nichika'].replace('。', '？', 1),
+                   'cues': {'nichika': cue}}
+        self.ai.config.shared_output_tokens = 320
+        self.ai.provider.chat.return_value = {'content': json.dumps(payload)}
+        expected = {'lines': lines, 'cues': {'nichika': {**base, 'changes': [first, last]}}}
+        self.assertEqual(self.ask().json, expected)
+        self.assertEqual(self.ask().json, expected)
+        self.ai.provider.chat.assert_called_once()
+        self.assertEqual(self.ai.provider.chat.call_args.kwargs['max_tokens'], 320)
+        self.assertIn('changes', self.ai.provider.chat.call_args.args[0][0]['content'])
+
+    def test_bad_changes_never_change_the_text_mood_or_sticker(self):
+        base = {'emotion': 'wry', 'intensity': 1, 'emoji_id': 'n_flat'}
+        first = {'after': '这么晚，', 'emotion': 'shy', 'intensity': 2}
+        second = {'after': '好听，', 'emotion': 'happy', 'intensity': 1}
+
+        def check(text, changes, keep=None):
+            with self.subTest(text=text, changes=changes):
+                lines = {**LINES, 'nichika': text}
+                raw = {**lines, 'cues': {'nichika': {**base, 'changes': changes}}}
+                expected = {**base, **({'changes': keep} if keep else {})}
+                self.assertEqual(parse_shared_lines(json.dumps(raw)), {**lines, 'cues': {'nichika': expected}})
+                self.assertEqual(shared_fields(raw), {'lines': lines, 'cues': {'nichika': expected}})
+
+        text = '怎么又练到这么晚，可这句确实好听，今天也辛苦啦。'
+        for invalid in (True, {}, None, [first, second, first], ['shy'], [{'intensity': 1}],
+                        [{**first, 'intensity': True}], [{**first, 'emotion': 'wry'}],
+                        [{**first, 'emotion': []}], [{**first, 'emotion': 'invalid'}]):
+            check(text, invalid)
+        for after in (None, [], '', '。', '这么晚', ' 这么晚，', '不存在，', '辛苦啦。'):
+            check(text, [{**first, 'after': after}])
+        check('练到这么晚，原来还真能练到这么晚，真是坐不住呀。', [first])
+        check('怎么又练到这么晚，欸好听，今天也辛苦啦。', [first, second], [first])
+        check('这么晚，真不该再熬下去啦。', [first])
+        check('怎么又练到这么晚，快睡吧。', [first])
+        check('怎么又练到这么晚……今天也辛苦啦。', [{**first, 'after': '这么晚…'}])
+        check('好' * 24 + '，今天也辛苦啦。', [{**first, 'after': '好' * 24 + '，'}])
+        check(text, [second, first], [second])
+        check(text, [first, {**second, 'after': text[:-7]}], [first])
+        check(text, [first, {**second, 'emotion': 'shy'}], [first])
+        check(text, [None, second], [second])
+        check('又练到这么晚，可这句确实好听，今天也辛苦啦。', [first, second], [first])
 
     def test_invalid_cues_preserve_all_safe_lines(self):
         cases = [None, [], {'nichika': 'sad'}, {'nichika': {'emotion': [], 'intensity': 2}},
