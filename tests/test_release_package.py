@@ -14,7 +14,8 @@ class ReleasePackageTests(unittest.TestCase):
                 for name in ['sleepy_app/notifications/worker.py','sleepy_app/notifications/delivery.py','sleepy_app/notifications/templates.py','scripts/preflight.py','server.py','sleepy_app/app.py','clients/report_app.py','pet_ai/questions.json','comment_moderation_prompt.md','release-manifest.json']:self.assertIn(name,names)
                 self.assertIn('sleepy_app/personal/diary.py', names)
                 for name in ('requirements-lipsync.txt', 'sleepy_app/media/lipsync.py',
-                             'sleepy_app/media/mouth_track.py'):
+                             'scripts/migrate_bundled_music.py', 'scripts/bundled_music.json',
+                             'scripts/migrate_bundled_music.md', 'sleepy_app/media/mouth_track.py'):
                     self.assertIn(name, names)
                     self.assertEqual(archive.read(name), (ROOT / name).read_bytes())
                 for name in names:

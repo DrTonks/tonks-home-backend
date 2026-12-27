@@ -1,0 +1,34 @@
+{
+  "legacyAi": [
+    "-_b3b6a9cd.mp3"
+  ],
+  "groups": {
+    "ECLIPSE_4a41e344.mp3": [
+      {
+        "id": "nichika",
+        "isAiCover": true,
+        "artist": "七草日花",
+        "audio": "eclipse-nichika-8465867fa4fe.mp3",
+        "cover": "nichika-stage.jpg",
+        "mouth": "eclipse-nichika-8465867fa4fe.bin"
+      }
+    ],
+    "xiaoban_de7cfddb.mp3": [
+      {
+        "id": "nichika",
+        "isAiCover": true,
+        "artist": "七草日花",
+        "audio": "xiaoban-nichika-436085a778c9.mp3",
+        "cover": "nichika-stage.jpg",
+        "mouth": "xiaoban-nichika-436085a778c9.bin"
+      }
+    ]
+  },
+  "sha256": {
+    "eclipse-nichika-8465867fa4fe.mp3": "8465867fa4fe1ba5bdee3f6ace82e395545854267f622a964ab56cd17c4e90e2",
+    "nichika-stage.jpg": "d6b6e2114c0e768ae04e5bda6eef483c1cb7abb4a8f8280d81319c21e2ab6819",
+    "eclipse-nichika-8465867fa4fe.bin": "6f29c59a4040a8e1c8c133f81f5b0d4be635afeb332da83de85e8fb29f7d7bfb",
+    "xiaoban-nichika-436085a778c9.mp3": "436085a778c9c498219a985d51ce6fdbb187ea2912249e08dd8d2719b61624fe",
+    "xiaoban-nichika-436085a778c9.bin": "dbb8f3a1951bc3dacca8c7a596b71b353e1bf217eda8e6bc384b6e509731b9f3"
+  }
+}

@@ -71,6 +71,7 @@ function checkGitBase() {
   const releaseSources = [
     'server.py', 'manage_article_views.py', 'comment_moderation_prompt.md',
     'requirements.txt', 'requirements-lipsync.txt', 'sleepy_app', 'pet_ai', 'clients', 'jsonc_parser',
+    'scripts/migrate_bundled_music.py', 'scripts/bundled_music.json', 'scripts/migrate_bundled_music.md',
     'scripts/preflight.py', 'scripts/package_release.py', 'scripts/ship.mjs',
     'scripts/ship_remote.py', 'package.json', 'pnpm-lock.yaml',
     'pnpm-workspace.yaml', 'tests',
