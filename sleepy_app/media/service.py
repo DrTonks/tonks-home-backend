@@ -68,14 +68,14 @@ class MediaService:
         self.runtime.d.load()
         music_files = self.runtime.d.data.get('music_files', [])
         result = []
-        versions = self.lipsync.versions()
+        metadata = self.lipsync.metadata()
         for m in music_files:
             item = dict(m)
             item.pop('_promotedVersion', None)
             fname = os.path.basename(m.get('filename', ''))
             item['hasLyrics'] = bool(fname) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, fname + '.lrc'))
-            item['hasLipSync'] = fname in versions
-            item['lipSyncVersion'] = versions.get(fname)
+            item['lipSyncVersion'], item['durationSeconds'] = metadata.get(fname, (None, None))
+            item['hasLipSync'] = fname in metadata
             cover_name = os.path.basename(m.get('cover', ''))
             item['hasCover'] = bool(cover_name) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, cover_name))
             item['coverUrl'] = f'/music/cover/{fname}' if item['hasCover'] else None

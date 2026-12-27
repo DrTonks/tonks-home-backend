@@ -105,6 +105,33 @@ class MusicLipSyncTests(unittest.TestCase):
         self.assertEqual(self.delete_version(alt, sibling)["deleted"], sibling)
         self.assertEqual(self.cache.names(), [before, alt, after])
 
+    @patch.object(lipsync, "generate", side_effect=[bytes(241), bytes(360)])
+    def test_duration_is_per_recording_in_a_single_query_and_survives_promotion(self, generate):
+        parent = self.upload()
+        child = self.recording("alternative", parent)
+        self.assertIsNone(self.listing()["durationSeconds"])
+        self.assertEqual(self.cache.sync(), 0)
+        with patch.object(self.cache, "_read", wraps=self.cache._read) as read:
+            tracks = self.client.get("/music/list").get_json()["music"]
+            read.assert_called_once()
+            self.assertIn("length(frames)", read.call_args.args[0])
+        self.assertAlmostEqual(tracks[0]["durationSeconds"], 241 / 24)
+        self.assertEqual(tracks[1]["durationSeconds"], 15)
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(self.delete_version(parent, parent)["promoted"], child)
+        self.assertEqual(self.listing()["durationSeconds"], 15)
+        (self.cache.music / child).write_bytes(b"another recording")
+        self.assertIsNone(self.listing()["durationSeconds"])
+
+    @patch.object(lipsync, "generate", side_effect=ValueError("analysis failed"))
+    def test_failed_analysis_allows_playback_without_estimate(self, generate):
+        self.upload()
+        self.assertEqual(self.cache.sync(), 1)
+        item = self.listing()
+        self.assertFalse(item["hasLipSync"])
+        self.assertIsNone(item["durationSeconds"])
+        generate.assert_called_once()
+
     def test_stale_unscoped_delete_cannot_remove_promoted_last_recording(self):
         base = self.recording("original")
         alt = self.recording("second", base)

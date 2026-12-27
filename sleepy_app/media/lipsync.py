@@ -15,7 +15,7 @@ import threading
 import time
 
 from sleepy_app.config import PROJECT_ROOT, Paths
-from sleepy_app.media.mouth_track import MAX_FRAMES
+from sleepy_app.media.mouth_track import FPS, MAX_FRAMES
 
 LOG = logging.getLogger(__name__)
 ALGORITHM = "centre-v1"
@@ -87,10 +87,16 @@ class LipSync:
             LOG.warning("Music lip-sync cache unavailable: %s", exc)
             return []
 
+    def metadata(self):
+        # SQLite length(BLOB) reads the size without loading the audio envelope.
+        # One byte per frame, including the padded final frame. The player
+        # replaces this estimate once the decoder reports the actual duration.
+        rows = self._read("SELECT name,source,version,length(frames) FROM tracks WHERE version IS NOT NULL")
+        return {name: (version, count / FPS) for name, source, version, count in rows
+                if count and 0 < count <= MAX_FRAMES and source == fingerprint(self.music / name)}
+
     def versions(self):
-        rows = self._read("SELECT name,source,version FROM tracks WHERE version IS NOT NULL")
-        return {name: version for name, source, version in rows
-                if source == fingerprint(self.music / name)}
+        return {name: info[0] for name, info in self.metadata().items()}
 
     def read(self, name):
         if name not in self.names():
