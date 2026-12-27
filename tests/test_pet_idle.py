@@ -56,6 +56,25 @@ class IdleTests(unittest.TestCase):
         self.day.return_value = '2026-12-13'
         self.assertEqual(self.index(), {'day': '2026-12-13', 'diary': False, 'topics': []})
 
+    def test_recommendation_cues_keep_only_nichika_stickers(self):
+        base = {'emotion': 'curious', 'intensity': 1}
+        for i, sticker in enumerate(('n_curious', 'quiet_angry', 'https://example.org', [], None), 1):
+            with self.subTest(sticker=sticker):
+                title = f'示例曲目{i}'
+                row = self.add(title=title)
+                path = '/pet/idle/' + self.index()['topics'][0]
+                cue = {**base, 'emoji_id': sticker} if sticker is not None else base
+                payload = {**LINES, 'cues': {'nichika': cue}}
+                self.ai.provider.chat.return_value = {'content': json.dumps(payload)}
+                expected = cue if sticker == 'n_curious' else base
+                for _ in range(2):
+                    self.assertEqual(self.client.post(path).json, {
+                        'title': title, 'lines': LINES, 'cues': {'nichika': expected},
+                    })
+                self.assertEqual(self.ai.provider.chat.call_count, i)
+                self.assertEqual(self.ai.search.search.call_count, i)
+                self.store.delete(row['id'])
+
     def test_existing_pair_does_not_trigger_an_extra_search_or_chat(self):
         self.add()
         path = '/pet/idle/' + self.index()['topics'][0]

@@ -71,6 +71,35 @@ class DiaryReactionTests(unittest.TestCase):
         self.assertEqual(self.ask().status_code, 200)
         self.assertEqual(self.ai.provider.chat.call_count, 3)
 
+    def test_nichika_cue_is_sanitized_and_cached_with_the_current_revision(self):
+        cue = {'emotion': 'wry', 'intensity': 2, 'emoji_id': 'n_flat'}
+        cues = {'nichika': {**cue, 'asset': 'https://example.org'}, 'static': cue}
+        self.ai.provider.chat.return_value = {'content': json.dumps({**LINES, 'cues': cues})}
+        for _ in range(2):
+            self.assertEqual(self.ask().json, {'lines': LINES, 'cues': {'nichika': cue}})
+        self.ai.provider.chat.assert_called_once()
+        self.ai.search.search.assert_called_once()
+        prompt = self.ai.provider.chat.call_args.args[0][0]['content']
+        self.assertIn('n_flat', prompt)
+        self.assertNotIn('quiet_angry', prompt)
+        self.save(DAY, '换了一篇日记')
+        self.ai.provider.chat.return_value = {'content': json.dumps(LINES)}
+        self.assertEqual(self.ask(revision=2).json, {'lines': LINES})
+
+    def test_invalid_cues_preserve_all_safe_lines(self):
+        cases = [None, [], {'nichika': 'sad'}, {'nichika': {'emotion': [], 'intensity': 2}},
+                 {'nichika': {'emotion': 'unknown', 'intensity': 1}},
+                 *({'nichika': {'emotion': 'shy', 'intensity': value}}
+                   for value in (None, 0, 3, 1.0, True, '2', []))]
+        for i, cues in enumerate(cases, 1):
+            with self.subTest(cues=cues):
+                day = f'2026-11-{i:02d}'
+                self.save(day, '今天随手写了一段。')
+                self.ai.provider.chat.return_value = {'content': json.dumps({**LINES, 'cues': cues})}
+                self.assertEqual(self.ask(day).json, {'lines': LINES})
+                self.assertEqual(self.ask(day).json, {'lines': LINES})
+                self.assertEqual(self.ai.provider.chat.call_count, i)
+
     def test_existing_pair_expires_normally_without_extra_generation(self):
         self.assertEqual(self.ask().status_code, 200)
         previous = {k: LINES[k] for k in ('static', 'live2d')}
@@ -88,7 +117,8 @@ class DiaryReactionTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 day = f'2026-12-{i:02d}'
                 self.save(day, '看了电影《示例》。')
-                self.ai.provider.chat.return_value = {'content': json.dumps({**pair, **extra})}
+                cues = {'nichika': {'emotion': 'curious', 'intensity': 1}}
+                self.ai.provider.chat.return_value = {'content': json.dumps({**pair, **extra, 'cues': cues})}
                 for _ in range(2):
                     self.assertEqual(self.ask(day).json, {'lines': pair})
                 self.assertEqual(self.ai.provider.chat.call_count, i)
