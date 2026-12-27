@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,29 @@ class CalibrationTests(unittest.TestCase):
         with self.client.get("/music/" + path) as res:
             self.assertEqual(res.status_code, status)
             return res.get_data()
+
+    def test_replacement_fails_closed_when_precise_lyrics_cannot_be_verified(self):
+        name = self.upload()
+        self.assertEqual(self.submit(self.claim())["status"], "active")
+
+        def replace():
+            with patch.object(self.media, "_validate_replacement", return_value=True):
+                return self.client.post("/music/replace", headers=ADMIN, data={
+                    "filename": name, "groupFilename": name, "file": (BytesIO(b"new"), "take.mp3")
+                }).get_json()
+
+        for path in (self.media.calibration.db, self.cache.db):
+            db = sqlite3.connect(path)
+            try:
+                db.execute("BEGIN EXCLUSIVE")
+                self.assertFalse(replace()["success"])
+            finally:
+                db.close()
+            self.assertEqual(self.cache.names(), [name])
+            self.assertEqual(self.read("lyrics/" + name).decode(), PRECISE)
+            self.assertEqual(self.read("lipsync/" + name), MOUTH)
+        new = replace()["filename"]
+        self.assertEqual(self.read("lyrics/" + new).decode(), PRECISE)
 
     def test_worker_activation_disable_and_private_job_fields(self):
         name = self.upload()
@@ -147,8 +171,6 @@ class CalibrationTests(unittest.TestCase):
         self.upload("[offset:+32]\n" + LRC)
         fixed = self.upload()
         self.start_patch(patch.dict(recording_cues.RECORDINGS, {fixed: ("v", "hash", ())}))
-        bundled = self.upload()
-        self.start_patch(patch.dict(self.media.calibration.bundled, {bundled: {}}))
         child = self.upload(artist="different", parent=legacy)
         job = self.claim()
         self.assertEqual(job["filename"], child)

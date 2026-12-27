@@ -3,7 +3,10 @@ import json
 import os
 from pathlib import Path
 import re
+from contextlib import ExitStack
+import shutil
 import sqlite3
+import subprocess
 import sleepy_app.common.responses as u
 from flask import Response, redirect, request, send_from_directory
 from sleepy_app.media.lipsync import LipSync
@@ -12,10 +15,6 @@ from sleepy_app.media.recording_cues import calibrated_lyrics
 from sleepy_app.media.lyrics import MAX_LYRICS_BYTES, normalize_lyrics
 from werkzeug.utils import secure_filename
 import uuid
-
-# Generated from the static assets manifest by scripts/sync_bundled_music.py.
-# Uploaded versions have separate playlist entries and need no registration.
-BUNDLED = json.loads(Path(__file__).with_name('bundled_music.json').read_text(encoding='utf-8'))
 
 
 def _without_version(tracks, group, filename):
@@ -54,7 +53,7 @@ class MediaService:
     def __init__(self, runtime):
         self.runtime = runtime
         self.lipsync = LipSync(runtime.MUSIC_DIR, runtime.d.filename)
-        self.calibration = Calibration(self.lipsync, BUNDLED)
+        self.calibration = Calibration(self.lipsync)
 
     def serve_image(self, filename):
         """提供博客项目/时光机图片"""
@@ -75,6 +74,11 @@ class MediaService:
         """获取音乐文件列表（含 hasLyrics：是否有配对的 .lrc 歌词）"""
         self.runtime.d.load()
         music_files = self.runtime.d.data.get('music_files', [])
+        response = u.format_dict({'success': True, 'music': self._music_items(music_files)})
+        response.cache_control.no_store = True
+        return response
+
+    def _music_items(self, music_files):
         result = []
         metadata = self.lipsync.metadata()
         versions_by_name = self.calibration.versions(metadata)
@@ -92,17 +96,9 @@ class MediaService:
             item['coverVersion'] = self._cover_version(cover_name)
             item['hasCover'] = item['coverVersion'] is not None
             item['coverUrl'] = f'/music/cover/{fname}' if item['hasCover'] else None
-            overrides = item.pop('_performanceCovers', {})
-            versions = {}
-            for key in BUNDLED.get(fname, {}):
-                version = self._cover_version(overrides.get(key))
-                if version is not None:
-                    versions[key] = version
-            if versions:
-                item['performanceCoverVersions'] = versions
+            item.pop('_performanceCovers', None)
             result.append(item)
-        return u.format_dict({'success': True, 'music': result})
-
+        return result
 
     def music_stream(self, filename):
         """流媒体播放音乐文件"""
@@ -255,17 +251,13 @@ class MediaService:
         safe_name = os.path.basename(filename)
         self.runtime.d.load()
         entry = next((m for m in self.runtime.d.data.get('music_files', []) if m.get('filename') == safe_name), None)
-        performance = request.args.get('performanceId')
-        if performance is not None:
-            if performance not in BUNDLED.get(safe_name, {}):
-                return self.runtime.common_security.reterr(code='not found', message='unknown performance'), 404
-            name = entry.get('_performanceCovers', {}).get(performance) if entry else None
-        else:
-            name = entry.get('cover') if entry else None
+        if 'performanceId' in request.args:
+            return Response(status=404)
+        name = entry.get('cover') if entry else None
         cover_name = os.path.basename(name or '')
         if not cover_name or not os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, cover_name)):
             missing = self.runtime.common_security.reterr(code='not found', message=f'cover not found: {safe_name}')
-            return (missing, 404) if performance is not None else missing
+            return missing
         return send_from_directory(self.runtime.MUSIC_DIR, cover_name, conditional=True)
 
 
@@ -275,17 +267,10 @@ class MediaService:
         if auth_err:
             return auth_err
         form = request.form
-        performance = form.get('performanceId')
-        if 'groupFilename' in form or performance is not None:
-            safe_name = form.get('groupFilename', '')
-            if ('filename' in form or len(form.getlist('groupFilename')) != 1
-                    or len(form.getlist('performanceId')) != 1
-                    or performance not in BUNDLED.get(safe_name, {})):
-                return self.runtime.common_security.reterr(code='bad request', message='invalid performance')
-        else:
-            safe_name = form.get('filename', '')
-            if not safe_name or len(form.getlist('filename')) != 1 or any(c in safe_name for c in '/\\:\0'):
-                return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
+        safe_name = form.get('filename', '')
+        if ('groupFilename' in form or 'performanceId' in form or not safe_name
+                or len(form.getlist('filename')) != 1 or any(c in safe_name for c in '/\\:\0')):
+            return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
         cover_file = request.files.get('cover')
         if not cover_file or not cover_file.filename:
             return self.runtime.common_security.reterr(code='bad request', message='cover is required')
@@ -304,15 +289,9 @@ class MediaService:
                 u.error(f'Cover save failed: {exc}')
                 return self.runtime.common_security.reterr(code='server error', message='failed to save cover')
             updated = dict(entry)
-            if performance is None:
-                previous = entry.get('cover')
-                updated['cover'] = cover_name
-                url = f'/music/cover/{safe_name}'
-            else:
-                covers = entry.get('_performanceCovers', {})
-                previous = covers.get(performance)
-                updated['_performanceCovers'] = {**covers, performance: cover_name}
-                url = f'/music/cover/{safe_name}?performanceId={performance}'
+            previous = entry.get('cover')
+            updated['cover'] = cover_name
+            url = f'/music/cover/{safe_name}'
             try:
                 stamp = os.stat(os.path.join(self.runtime.MUSIC_DIR, cover_name)).st_mtime_ns
                 self.runtime.d.dset('music_files', [updated if m is entry else m for m in music_files])
@@ -332,6 +311,119 @@ class MediaService:
         })
 
 
+    @staticmethod
+    def _validate_replacement(path):
+        """Decode before discarding a good recording. Keep the decoder outside the playlist lock."""
+        import imageio_ffmpeg
+        from sleepy_app.media.mouth_track import FPS, MAX_FRAMES
+
+        maximum = MAX_FRAMES // FPS
+        fmt = 'mov' if path.suffix == '.m4a' else path.suffix[1:]
+        result = subprocess.run([
+            imageio_ffmpeg.get_ffmpeg_exe(), '-nostdin', '-loglevel', 'error',
+            '-xerror', '-abort_on', 'empty_output', '-max_alloc', str(32 << 20),
+            '-threads', '1', '-filter_threads', '1', '-protocol_whitelist', 'file',
+            '-format_whitelist', fmt, '-i', str(path), '-map', '0:a:0',
+            '-t', str(maximum + 1), '-progress', 'pipe:1', '-f', 'null', '-',
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
+        durations = re.findall(rb'^out_time_us=(\d+)', result.stdout, re.M)
+        return (result.returncode == 0 and bool(durations)
+                and 0 < int(durations[-1]) <= maximum * 1_000_000)
+
+    @staticmethod
+    def _discard_music_file(path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            u.warning(f'Could not clean up unused music file: {exc}')
+
+    def music_replace(self):
+        """Replace one recording without removing its playlist slot or sibling versions."""
+        error = self.runtime.common_security.reterr
+        denied = self.runtime.common_security.require_admin()
+        if denied:
+            return denied
+        form, files = request.form, request.files
+        if (set(form) != {'filename', 'groupFilename'} or any(len(form.getlist(k)) != 1 for k in form)
+                or 'file' not in files or set(files) - {'file', 'lyrics'}
+                or any(len(files.getlist(k)) != 1 for k in files)):
+            return error(code='bad request', message='expected filename, groupFilename, file and optional lyrics')
+        name, group = form['filename'], form['groupFilename']
+        if any(not f or f in ('.', '..') or any(c in f for c in '/\\:\0') for f in (name, group)):
+            return error(code='bad request', message='invalid recording name')
+        audio = files['file']
+        ext = Path(audio.filename or '').suffix.lower()
+        if ext not in self.runtime.ALLOWED_MUSIC_EXTENSIONS:
+            return error(code='invalid audio', message='unsupported audio format')
+        lyrics = None
+        if 'lyrics' in files:
+            sub = files['lyrics']
+            try:
+                lyrics = normalize_lyrics(sub.filename or '', sub.read(MAX_LYRICS_BYTES + 1))
+            except ValueError as exc:
+                return error(code='invalid lyrics', message=str(exc))
+
+        root = Path(self.runtime.MUSIC_DIR)
+        new = f'music_{uuid.uuid4().hex}{ext}'
+        path = root / new
+        try:
+            with ExitStack() as staged:
+                def stage(target):
+                    stream = target.open('xb')
+                    staged.callback(self._discard_music_file, target)
+                    return stream
+
+                with stage(path) as stream:
+                    audio.save(stream)
+                if not self._validate_replacement(path):
+                    return error(code='invalid audio', message='invalid, empty or overlong recording')
+
+                # Only commit against the live target. A second replace, deletion or promotion
+                # during upload/validation must never redirect this edit to another recording.
+                with self.runtime.write_lock, self.calibration.hold_updates():
+                    self.runtime.d.load()
+                    tracks = self.runtime.d.data.get('music_files', [])
+                    target = next((t for t in tracks if t['filename'] == name), None)
+                    if (not target or (target.get('versionOf') or name) != group
+                            or not any(t['filename'] == group and not t.get('versionOf') for t in tracks)):
+                        return error(code='conflict', message='recording changed, refresh the playlist')
+                    updated = {**target, 'filename': new, 'recordingId': target.get('recordingId') or name}
+                    updated.pop('_calibrationSource', None)
+                    if lyrics is None:
+                        lyrics = self.calibration.current_lyrics(name)
+                    if lyrics is not None:
+                        with stage(root / (new + '.lrc')) as stream:
+                            stream.write(lyrics)
+                        self.calibration.mark_upload(updated, lyrics)
+
+                    cover = target.get('cover')
+                    if cover:
+                        old = root / os.path.basename(cover)
+                        updated['cover'] = new + '.cover' + old.suffix
+                        with old.open('rb') as source, stage(root / updated['cover']) as stream:
+                            shutil.copyfileobj(source, stream)
+
+                    revised = [updated if t is target else
+                               {**t, 'versionOf': new} if t.get('versionOf') == name else t
+                               for t in tracks]
+                    response = u.format_dict({'success': True, 'replaced': name, 'filename': new,
+                                              'music': self._music_items(revised)})
+                    self.runtime.d.dset('music_files', revised)
+                    staged.pop_all()
+        except (OSError, sqlite3.Error, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
+            u.error(f'Music replacement failed: {exc}')
+            return error(code='server error', message='could not replace audio')
+
+        # The snapshot already points at the new files. Cleanup is best-effort.
+        self.lipsync.wake.set()
+        self._discard_music_file(root / name)
+        self._discard_music_file(root / (name + '.lrc'))
+        self._discard_music_file(root / (name + '.mouth'))
+        if cover and not any(t.get('cover') == cover for t in revised):
+            self._remove_cover(name, cover)
+        self.calibration.forget(name)
+        return response
+
     def music_upload(self):
         """上传音乐文件（需管理员密钥）"""
         auth_err = self.runtime.common_security.require_admin()
@@ -344,8 +436,6 @@ class MediaService:
         parent = request.form.get('versionOf', '').strip()
         if parent and not request.form.get('artist', '').strip():
             return self.runtime.common_security.reterr(code='bad request', message='artist is required for a version')
-        if parent and request.form.get('artist', '').strip() in BUNDLED.get(parent, {}).values():
-            return self.runtime.common_security.reterr(code='bad request', message='duplicate bundled singer')
         ai_flag = request.form.get('isAiCover', 'false')
         if ai_flag not in ('true', 'false'):
             return self.runtime.common_security.reterr(code='bad request', message='invalid isAiCover')
@@ -495,13 +585,13 @@ class MediaService:
         if not isinstance(body, dict):
             return self.runtime.common_security.reterr(code='bad request', message='expected JSON object')
 
+        if set(body) - {'filename', 'groupFilename', 'single'}:
+            return self.runtime.common_security.reterr(code='bad request', message='unsupported deletion fields')
         safe_name = body.get('filename')
         if not isinstance(safe_name, str) or not safe_name:
             return self.runtime.common_security.reterr(code='bad request', message='filename is required')
         if safe_name in ('.', '..') or any(c in safe_name for c in '/\\:\0'):
             return self.runtime.common_security.reterr(code='bad request', message='invalid filename')
-        if safe_name in BUNDLED:
-            return self.runtime.common_security.reterr(code='bad request', message='original required by bundled version')
         group = body.get('groupFilename')
         if 'groupFilename' in body and (not isinstance(group, str) or not group):
             return self.runtime.common_security.reterr(code='bad request', message='invalid groupFilename')
@@ -559,6 +649,7 @@ class MediaService:
         except Exception as e:
             u.error(f'Failed to delete lyrics file: {e}')
 
+        self._discard_music_file(Path(file_path + '.mouth'))
         self.remove_music_cover_files(safe_name)
         self.calibration.forget(safe_name)
         self.lipsync.wake.set()

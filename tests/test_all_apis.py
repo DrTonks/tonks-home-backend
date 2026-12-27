@@ -230,6 +230,7 @@ class AllApiRoutesTest(unittest.TestCase):
             ("GET", "/music/cover/<path:filename>"),
             ("POST", "/music/upload"),
             ("POST", "/music/cover/upload"),
+            ("POST", "/music/replace"),
             ("POST", "/music/delete"),
             ("POST", "/music/reorder"),
             ("POST", "/music/calibration"),

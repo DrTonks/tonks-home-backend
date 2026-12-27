@@ -2,7 +2,7 @@
 envelope remain the fallback; a sidecar publishes a complete replacement pair.
 """
 from base64 import b64decode
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import logging
@@ -13,7 +13,7 @@ import time
 
 from .lipsync import fingerprint, FPS, MAX_FRAMES
 from .lyrics import MAX_LYRICS_BYTES, decode_lyrics, normalize_lyrics
-from .recording_cues import RECORDINGS
+from .recording_cues import RECORDINGS, calibrated_lyrics
 
 LOG = logging.getLogger(__name__)
 LEASE_SECONDS = 3600
@@ -145,13 +145,12 @@ def digest(*parts):
 
 
 class Calibration:
-    def __init__(self, cache, bundled):
+    def __init__(self, cache):
         self.cache = cache
         self.db = cache.db.with_name("calibration.sqlite3")
-        self.bundled = bundled
 
     def source(self, name):
-        if not isinstance(name, str) or not NAME.fullmatch(name) or name in RECORDINGS or name in self.bundled:
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name in RECORDINGS:
             return None
         audio = fingerprint(self.cache.music / name)
         lyrics = fingerprint(self.cache.music / (name + ".lrc"))
@@ -164,7 +163,7 @@ class Calibration:
                 # This private marker is committed atomically with the upload.
                 song["_calibrationSource"] = source
 
-    def _active(self, name=None):
+    def _active(self, name=None, *, strict=False):
         """Read only. Failure of the optional sidecar must not block playback."""
         if not self.db.is_file():
             return []
@@ -174,6 +173,8 @@ class Calibration:
             with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 return db.execute(query, (name,) if name else ()).fetchall()
         except sqlite3.Error as exc:
+            if strict:
+                raise
             LOG.warning("Calibration unavailable: %s", exc)
             return []
 
@@ -181,15 +182,36 @@ class Calibration:
         return {name: version for name, source, base, version in self._active()
                 if name in metadata and base == metadata[name][0] and source == self.source(name)}
 
-    def read(self, name, base=None):
+    def read(self, name, base=None, *, strict=False):
         if not name:
             return None
-        for _, source, expected, version, text, frames in self._active(name):
+        for _, source, expected, version, text, frames in self._active(name, strict=strict):
             if source != self.source(name):
                 continue
-            if base == expected or (base is None and self.cache.matches_version(name, expected)):
+            if base == expected or (base is None and self.cache.matches_version(name, expected, strict=strict)):
                 return version, text, frames
         return None
+
+    @contextmanager
+    def hold_updates(self):
+        """Prevent job approval between snapshot and playlist commit, even across processes."""
+        if not self.db.is_file():
+            yield
+            return
+        with closing(sqlite3.connect(self.db, timeout=.1)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield  # No writes here. Closing releases the reservation.
+
+    def current_lyrics(self, name):
+        """Snapshot the timeline the player actually receives, including approved edits."""
+        path = self.cache.music / (name + '.lrc')
+        if not path.is_file():
+            return None
+        active = self.read(name, strict=True)
+        if active:
+            return active[1]
+        corrected = calibrated_lyrics(name, self.cache.music, self.cache, strict=True)
+        return corrected if corrected is not None else path.read_bytes()
 
     def forget(self, name):
         if self.db.is_file():

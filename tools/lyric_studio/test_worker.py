@@ -38,7 +38,7 @@ class Cache:
     def names(self):
         return [NAME]
 
-    def matches_version(self, name, version):
+    def matches_version(self, name, version, *, strict=False):
         return (name, version) == (NAME, "baseline")
 
 
@@ -92,7 +92,7 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.work = root / "private"
-        self.queue = Calibration(Cache(root), {})
+        self.queue = Calibration(Cache(root))
         self.audio = root / NAME
         self.subtitles = root / (NAME + ".lrc")
         self.subtitles.write_bytes(TEXT)

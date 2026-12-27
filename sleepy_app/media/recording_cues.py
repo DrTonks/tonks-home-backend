@@ -28,17 +28,19 @@ RECORDINGS = {
 }
 
 
-def calibrated_lyrics(filename, directory, lipsync):
+def calibrated_lyrics(filename, directory, lipsync, *, strict=False):
     recording = RECORDINGS.get(filename)
     if recording is None:
         return None
     version, digest, stops = recording
-    if not lipsync.matches_version(filename, version):
+    if not lipsync.matches_version(filename, version, strict=strict):
         return None
     try:
         with (Path(directory) / (filename + ".lrc")).open("rb") as stream:
             raw = stream.read(65537)
     except OSError:
+        if strict:
+            raise
         return None
     if len(raw) > 65536 or sha256(raw).hexdigest() != digest:
         return None

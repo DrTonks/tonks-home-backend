@@ -33,6 +33,25 @@ def fingerprint(path):
     return f"{ALGORITHM}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_ino}"
 
 
+def isolated_frames(path):
+    """A vocal stem can supply better cues than the backing mix. Verify both before reuse."""
+    sidecar = path.with_name(path.name + ".mouth")
+    if not sidecar.is_file():
+        return None
+    with sidecar.open("rb") as f:
+        digest, frames = f.read(32), f.read(MAX_FRAMES + 1)
+    if 0 < len(frames) <= MAX_FRAMES:
+        check = hashlib.sha256()
+        with path.open("rb") as audio:
+            for block in iter(lambda: audio.read(262144), b""):
+                check.update(block)
+        check.update(frames)
+        if check.digest() == digest:
+            return frames
+    LOG.warning("Ignoring mismatched stem track for %r", path.name)
+    return None
+
+
 def generate(path):
     """Keep decoding and numpy out of the web process and cap child runtime."""
     # FFmpeg creates scheduler threads even with a single decoder thread. Limit
@@ -59,6 +78,18 @@ def generate(path):
     return frames
 
 
+def create_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS tracks(
+        name TEXT PRIMARY KEY, source TEXT NOT NULL, version TEXT, frames BLOB,
+        failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)""")
+
+
+def store_frames(db, name, source, frames):
+    version = hashlib.sha256(source.encode() + frames).hexdigest()[:20]
+    db.execute("INSERT OR REPLACE INTO tracks(name,source,version,frames) VALUES(?,?,?,?)",
+               (name, source, version, frames))
+
+
 class LipSync:
     """music_files is the persistent work list. Only the background worker writes."""
 
@@ -77,13 +108,15 @@ class LipSync:
             and song["filename"] not in {".", ".."} and "\\" not in song["filename"]
         ))
 
-    def _read(self, sql, params=()):
+    def _read(self, sql, params=(), *, strict=False):
         if not self.db.is_file():
             return []
         try:
             with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 return db.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
+            if strict:
+                raise
             LOG.warning("Music lip-sync cache unavailable: %s", exc)
             return []
 
@@ -98,10 +131,10 @@ class LipSync:
     def versions(self):
         return {name: info[0] for name, info in self.metadata().items()}
 
-    def matches_version(self, name, version):
+    def matches_version(self, name, version, *, strict=False):
         """Check a known recording without loading the playlist or audio frames."""
         return bool(self._read("SELECT 1 FROM tracks WHERE name=? AND source=? AND version=?",
-                               (name, fingerprint(self.music / name), version)))
+                               (name, fingerprint(self.music / name), version), strict=strict))
 
     def read(self, name):
         if name not in self.names():
@@ -126,7 +159,8 @@ class LipSync:
             if not retry and previous[2] > time.time():
                 return False
         try:
-            frames = generate(self.music / name)
+            path = self.music / name
+            frames = isolated_frames(path) or generate(path)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             LOG.warning("Cannot generate music lip-sync for %r: %s", name, exc)
             # A failed forced rebuild must not throw away a valid existing curve.
@@ -138,9 +172,7 @@ class LipSync:
             return False
         if fingerprint(self.music / name) != source or name not in self.names():
             return False
-        version = hashlib.sha256(source.encode() + frames).hexdigest()[:20]
-        db.execute("INSERT OR REPLACE INTO tracks(name,source,version,frames) VALUES(?,?,?,?)",
-                   (name, source, version, frames))
+        store_frames(db, name, source, frames)
         LOG.info("Music lip-sync ready: %r (%d bytes)", name, len(frames))
         return True
 
@@ -150,9 +182,7 @@ class LipSync:
             return 0
         self.db.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.db, timeout=TIMEOUT + 5)) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS tracks(
-                name TEXT PRIMARY KEY, source TEXT NOT NULL, version TEXT, frames BLOB,
-                failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)""")
+            create_table(db)
             failures = 0
             for name in names:
                 with db:
