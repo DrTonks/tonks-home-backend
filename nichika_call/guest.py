@@ -185,8 +185,10 @@ class GuestChat:
             pass
         finally:
             self.connections -= 1
-            with suppress(ConnectionError):
-                await ws.close()
+            # An ordinary HTTP request failed the upgrade. Preserve its 400 response.
+            if ws.prepared:
+                with suppress(ConnectionError):
+                    await ws.close()
         return ws
 
     async def conversation(self, ws, grant):

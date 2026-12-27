@@ -20,7 +20,7 @@ from .guest import GuestChat
 from .balances import get_balances
 from .engine import CHARACTERS, Dialogue, OCCASIONS, configured, ProviderError
 
-MAX_CALL = 300
+MAX_CALL = duplex.MAX_CALL
 DAILY_SECONDS = 1200
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -178,7 +178,8 @@ def create_app(filename=None):
             start = time.monotonic()
             try:
                 async with asyncio.timeout(MAX_CALL):
-                    await duplex.converse(ws, read_key(), occasion, character)
+                    await duplex.converse(ws, read_key(), occasion, character,
+                                          call_deadline=start + MAX_CALL)
             except TimeoutError:
                 raise duplex.EndCall('通话已到时或连接超时')
             finally:
@@ -239,8 +240,10 @@ def create_app(filename=None):
             pass
         finally:
             connections.discard(ws)
-            with suppress(ConnectionError):
-                await ws.close()
+            # An ordinary HTTP request failed the upgrade. Preserve its 400 response.
+            if ws.prepared:
+                with suppress(ConnectionError):
+                    await ws.close()
         return ws
 
     async def cleanup(_):

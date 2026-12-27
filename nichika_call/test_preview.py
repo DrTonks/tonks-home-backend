@@ -27,6 +27,7 @@ class Browser:
         self.inbox = asyncio.Queue()
         self.output = asyncio.Queue()
         self.closed = False
+        self.prepared = False
 
     def feed(self, body):
         if isinstance(body, bytes):
@@ -38,7 +39,7 @@ class Browser:
         self.inbox.put_nowait(packet)
 
     async def prepare(self, _):
-        pass
+        self.prepared = True
 
     async def close(self):
         self.closed = True
@@ -74,7 +75,7 @@ class VoiceSocket:
         self.sent = []
         self.heard = asyncio.Event()
 
-    def emit(self, kind, **fields):
+    def emit(self, kind, /, **fields):
         packed = msgpack.packb({'type': kind, **fields}, use_bin_type=True)
         self.inbox.put_nowait(SimpleNamespace(type=WSMsgType.BINARY, data=packed))
 
@@ -121,6 +122,15 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(app.cleanup)
         routes = {route.method: route.handler for route in app.router.routes()}
         self.access, self.channel = routes['POST'], routes['GET']
+
+    async def test_plain_http_keeps_the_upgrade_error(self):
+        async def not_websocket(_):
+            raise web.HTTPBadRequest()
+        self.browser.prepare = not_websocket
+        with self.assertRaises(web.HTTPBadRequest):
+            await self.channel(request())
+        self.assertFalse(self.browser.closed)
+        self.connect.assert_not_called()
 
     async def ticket(self, mode='phone', character=None):
         reply = await self.access(request(mode, character=character))
@@ -246,6 +256,13 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         await self.rejected(ticket, '许可失效')
         self.assertIsNone(self.totals())
         self.client.assert_not_called()
+
+    async def test_absolute_call_deadline_includes_connection_setup(self):
+        self.browser.feed({'ticket': await self.ticket()})
+        with patch.object(duplex, 'converse') as dial:
+            await self.channel(request())
+        dial.assert_awaited_once()
+        self.assertEqual(dial.await_args.kwargs['call_deadline'], self.now + preview.MAX_CALL)
 
     async def test_call_reservation_busy_replay_and_cleanup(self):
         unused = await self.ticket()
