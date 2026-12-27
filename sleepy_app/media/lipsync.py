@@ -98,6 +98,11 @@ class LipSync:
     def versions(self):
         return {name: info[0] for name, info in self.metadata().items()}
 
+    def matches_version(self, name, version):
+        """Check a known recording without loading the playlist or audio frames."""
+        return bool(self._read("SELECT 1 FROM tracks WHERE name=? AND source=? AND version=?",
+                               (name, fingerprint(self.music / name), version)))
+
     def read(self, name):
         if name not in self.names():
             return None

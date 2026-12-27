@@ -1,5 +1,6 @@
 """Music lip-sync API, incremental processing, and optional real codec coverage."""
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from contextlib import closing
 from importlib.util import find_spec
 import io
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 from sleepy_app.app import create_app
 from sleepy_app.config import Paths
-from sleepy_app.media import lipsync
+from sleepy_app.media import lipsync, recording_cues
 from sleepy_app.media.mouth_track import FPS, HOP, envelope
 
 
@@ -44,6 +45,87 @@ class MusicLipSyncTests(unittest.TestCase):
         self.assertTrue(self.cache.wake.is_set())
         self.cache.wake.clear()
         return result["file"]["filename"]
+
+    def test_srt_upload_filters_credits_and_preserves_a_rest_on_the_existing_route(self):
+        source = ("1\n00:00:00,000 --> 00:00:01,000\n作曲 : Example\n\n"
+                  "2\n00:00:01,000 --> 00:00:02,250\nHello\n\n"
+                  "3\n00:00:01,000 --> 00:00:02,250\n你好\n\n"
+                  "4\n00:00:06,000 --> 00:00:07,000\nGoodbye\n")
+        result = self.client.post("/music/upload?secret=music-test", data={
+            "file": (io.BytesIO(b"sample"), "track.mp3"),
+            "lyrics": (io.BytesIO(source.encode()), "track.SRT"),
+        }).get_json()
+        self.assertTrue(result["file"]["hasLyrics"])
+        name = result["file"]["filename"]
+        with self.client.get(f"/music/lyrics/{name}") as response:
+            self.assertRegex(response.mimetype, "text/plain")
+            self.assertEqual(response.get_data(as_text=True).splitlines(), [
+                "[tonks-srt:1]", "[00:01.000]Hello", "[00:01.000]你好", "[00:02.250]",
+                "[00:06.000]Goodbye", "[00:07.000]",
+            ])
+        self.assertTrue(self.client.get("/music/list").get_json()["music"][0]["hasLyrics"])
+        self.assertTrue(self.cache.wake.is_set())
+
+    def test_lyrics_write_failure_cleans_audio_and_cover_even_if_lyrics_path_is_invalid(self):
+        open_file, remove_file = open, os.remove
+
+        def fail_lyrics(func):
+            def check(path, *args, **kwargs):
+                if str(path).endswith(".lrc"):
+                    raise OSError("inaccessible lyrics file")
+                return func(path, *args, **kwargs)
+            return check
+
+        with patch("sleepy_app.media.service.open", fail_lyrics(open_file), create=True), \
+                patch("sleepy_app.media.service.os.remove", fail_lyrics(remove_file)):
+            result = self.client.post("/music/upload?secret=music-test", data={
+                "file": (io.BytesIO(b"sample"), "track.mp3"),
+                "lyrics": (io.BytesIO(b"[00:01]line"), "track.lrc"),
+                "cover": (io.BytesIO(b"cover"), "cover.png"),
+            }).get_json()
+        self.assertEqual(result["code"], "server error")
+        self.assertFalse(self.cache.wake.is_set())
+        self.assertEqual(self.cache.names(), [])
+        self.assertFalse(list(self.cache.music.glob("track*")))
+
+    def test_bad_subtitles_do_not_register_partial_upload_or_queue_analysis(self):
+        for body in (b"1\n00:00:01,000 --> 00:00:03,000\n[by:Editor]", b"not timed", b"x" * 2097153):
+            result = self.client.post("/music/upload?secret=music-test", data={
+                "file": (io.BytesIO(b"sample"), "track.mp3"),
+                "lyrics": (io.BytesIO(body), "track.srt"),
+                "cover": (io.BytesIO(b"cover"), "cover.png"),
+            }).get_json()
+            self.assertEqual(result["code"], "invalid lyrics")
+            self.assertFalse(self.cache.wake.is_set())
+            self.assertEqual(self.cache.names(), [])
+            self.assertFalse(list(self.cache.music.glob("track*")))
+
+    @patch.object(lipsync, "generate", return_value=b"\xff" * 96)
+    def test_calibration_is_read_only_conditional_and_recording_specific(self, _):
+        name = self.upload()
+        path = self.cache.music / (name + ".lrc")
+        raw = b'{"t":0}\n[00:01.000]A\n[00:01.000]B\n[00:03.000]C'
+        path.write_bytes(raw)
+        self.assertEqual(self.cache.sync(), 0)
+        version = self.cache.versions()[name]
+        override = (version, sha256(raw).hexdigest(), (1250, 3550))
+        url = f"/music/lyrics/{name}"
+        with patch.dict(recording_cues.RECORDINGS, {name: override}):
+            with self.client.get(url) as response:
+                self.assertEqual(response.get_data().splitlines(), [
+                    b"[00:01.000]A", b"[00:01.000]B", b"[00:01.250]", b"[00:03.000]C", b"[00:03.550]",
+                ])
+                tag = response.headers["ETag"]
+            self.assertEqual(path.read_bytes(), raw)
+            with self.client.get(url, headers={"If-None-Match": tag}) as response:
+                self.assertEqual(response.status_code, 304)
+            path.write_bytes(raw + b"\n")
+            with self.client.get(url) as response:
+                self.assertEqual(response.get_data(), raw + b"\n")
+            path.write_bytes(raw)
+            (self.cache.music / name).write_bytes(b"changed track")
+            with self.client.get(url) as response:
+                self.assertEqual(response.get_data(), raw)
 
     def test_versions_have_independent_media_and_guard_parent(self):
         parent = self.upload()

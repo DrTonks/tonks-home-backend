@@ -3,6 +3,8 @@ import os
 import sleepy_app.common.responses as u
 from flask import Response, redirect, request, send_from_directory
 from sleepy_app.media.lipsync import LipSync
+from sleepy_app.media.recording_cues import calibrated_lyrics
+from sleepy_app.media.lyrics import MAX_LYRICS_BYTES, normalize_lyrics
 from werkzeug.utils import secure_filename
 import uuid
 
@@ -129,6 +131,12 @@ class MediaService:
         lrc_name = safe_name + '.lrc'
         if not os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, lrc_name)):
             return self.runtime.common_security.reterr(code='not found', message=f'lyrics not found: {safe_name}')
+        calibrated = calibrated_lyrics(safe_name, self.runtime.MUSIC_DIR, self.lipsync)
+        if calibrated is not None:
+            response = Response(calibrated, mimetype='text/plain')
+            response.cache_control.no_cache = True
+            response.add_etag()
+            return response.make_conditional(request)
         return send_from_directory(self.runtime.MUSIC_DIR, lrc_name, mimetype='text/plain', conditional=True)
 
 
@@ -240,6 +248,16 @@ class MediaService:
         if ext not in self.runtime.ALLOWED_MUSIC_EXTENSIONS:
             return self.runtime.common_security.reterr(code='bad request', message=f'unsupported file type: {ext}. Allowed: {", ".join(self.runtime.ALLOWED_MUSIC_EXTENSIONS)}')
 
+        # Validate before persisting anything. Invalid subtitles must not leave
+        # an apparently successful instrumental upload behind.
+        lyrics = None
+        lyrics_file = request.files.get('lyrics')
+        if lyrics_file and lyrics_file.filename:
+            try:
+                lyrics = normalize_lyrics(lyrics_file.filename, lyrics_file.read(MAX_LYRICS_BYTES + 1))
+            except ValueError as exc:
+                return self.runtime.common_security.reterr(code='invalid lyrics', message=str(exc))
+
         # 只净化主文件名，防止全中文文件名在净化时丢失扩展名。
         stem = os.path.splitext(os.path.basename(file.filename))[0]
         base = secure_filename(stem) or 'music'
@@ -288,6 +306,26 @@ class MediaService:
                         self.remove_music_cover_files(save_name)
                     return self.runtime.common_security.reterr(code='bad request', message='invalid parent or duplicate singer')
                 title = original['title']
+            if lyrics is not None:
+                path = os.path.join(self.runtime.MUSIC_DIR, save_name)
+                try:
+                    with open(path + '.lrc', 'wb') as output:
+                        output.write(lyrics)
+                except OSError as exc:
+                    u.error(f'Lyrics save failed: {exc}')
+                    for failed in (path + '.lrc', path):
+                        try:
+                            os.remove(failed)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as cleanup_err:
+                            u.error(f'Upload cleanup failed: {cleanup_err}')
+                    if cover_name:
+                        try:
+                            self.remove_music_cover_files(save_name)
+                        except OSError as cleanup_err:
+                            u.error(f'Cover cleanup failed: {cleanup_err}')
+                    return self.runtime.common_security.reterr(code='server error', message='failed to save lyrics')
             new_entry = {
                 'filename': save_name,
                 'title': title,
@@ -301,16 +339,7 @@ class MediaService:
             music_files.append(new_entry)
             self.runtime.d.dset('music_files', music_files)
 
-        # 可选：随音乐一并上传的 LRC 歌词，存为 <音频文件名>.lrc（无则纯音乐）
-        has_lyrics = False
-        lyrics_file = request.files.get('lyrics')
-        if lyrics_file and lyrics_file.filename:
-            try:
-                lyrics_file.save(os.path.join(self.runtime.MUSIC_DIR, save_name + '.lrc'))
-                has_lyrics = True
-            except Exception as e:
-                u.error(f'Lyrics save failed: {e}')
-
+        has_lyrics = lyrics is not None
         self.lipsync.wake.set()
         u.info(f'Music uploaded: {save_name} title="{title}" artist="{artist}" lyrics={has_lyrics}')
         return u.format_dict({
