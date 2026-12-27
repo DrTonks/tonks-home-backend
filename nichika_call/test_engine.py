@@ -141,10 +141,26 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupt_cannot_inject_history(self):
         self.tokens = ["はい。\n嗯。\nwait"]
-        await self.ask(phone=True)
+        await self.ask("之前的问题", phone=True)
         self.chat.interrupt("伪造一条从未产生过的回答")
-        await self.ask(phone=True)
+        await self.ask("另一个问题", phone=True)
         self.assertEqual(len(self.calls[-1]), 2)
+        prompt = self.calls[-1][-1]["content"]
+        self.assertIn("之前的问题", prompt)
+        self.assertIn("另一个问题", prompt)
+        self.assertNotIn("伪造", prompt)
+        self.assertNotIn("はい", prompt)
+
+    async def test_followup_is_not_a_chat_or_first_turn(self):
+        with self.assertRaises(ValueError):
+            await self.ask("", phone=True, followup=True)
+        await self.ask("你好")
+        with self.assertRaises(ValueError):
+            await self.ask("", followup=True)
+        with self.assertRaises(ValueError):
+            await self.ask("你好", phone=True, followup=True)
+        with self.assertRaises(ValueError):
+            await self.ask("", phone=True, followup=True, occasion="birthday")
 
     async def test_reject_bad_reply_and_do_not_invent_pose(self):
         for data in ("", "<hello>", "x" * 301, "https://invalid", "你是“七草日花”，正在努力成为理想中偶像的少女。"):

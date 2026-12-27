@@ -193,18 +193,27 @@ class Dialogue:
             self._turns.pop()
         # Never let a transcript inject new assistant content.
         prefix = heard.strip() if isinstance(heard, str) else ""
-        if prefix and turn.text.startswith(prefix):
-            turn.text = prefix
-            turn.formatted = ""
+        turn.text = prefix if prefix and turn.text.startswith(prefix) else ""
+        turn.formatted = ""
+        # A cancelled generation can have no verified assistant text at all.
+        # Keep its real question, but drop unheard server-initiated prompts.
+        if turn.text or turn.prompt.startswith("<user_data>"):
             self._turns.append(turn)
 
-    async def reply(self, user_text: str, phone: bool = False, *, occasion: str | None = None) -> AsyncIterator[dict]:
+    async def reply(self, user_text: str, phone: bool = False, *, occasion: str | None = None,
+                    followup: bool = False) -> AsyncIterator[dict]:
         if self._busy:
             raise ValueError("busy")
         if not isinstance(user_text, str) or len(user_text) > MAX_INPUT or re.search(
                 r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", user_text):
             raise ValueError("invalid_input")
-        if occasion is not None:
+        if followup:
+            if not phone or not self._turns or user_text or occasion is not None:
+                raise ValueError("invalid_followup")
+            prompt = ("<silence_event>对方暂时没说话，用一句轻松的短句接住刚才的话题，"
+                      "或者轻声确认还在听吗。不要假装收到了新消息，不猜原因、不催促。"
+                      "仍按电话格式输出日语、中文意译和动作。</silence_event>")
+        elif occasion is not None:
             if (not phone or self._turns or user_text.strip() or not isinstance(occasion, str)
                     or occasion not in OCCASIONS):
                 raise ValueError("invalid_occasion")
@@ -216,10 +225,14 @@ class Dialogue:
 
         system = _instructions(self.character, phone, self.speech_rules)
         messages = [{"role": "system", "content": system}]
+        unanswered = []
         for pair in self._turns:
-            messages.append({"role": "user", "content": pair.prompt})
-            messages.append({"role": "assistant", "content": pair.formatted or pair.text})
-        messages.append({"role": "user", "content": prompt})
+            unanswered.append(pair.prompt)
+            if pair.text:
+                messages.append({"role": "user", "content": "\n".join(unanswered)})
+                messages.append({"role": "assistant", "content": pair.formatted or pair.text})
+                unanswered.clear()
+        messages.append({"role": "user", "content": "\n".join([*unanswered, prompt])})
 
         turn = _Turn(prompt)
         self._phone_turn = turn if phone else None
