@@ -232,6 +232,7 @@ class AllApiRoutesTest(unittest.TestCase):
             ("POST", "/music/cover/upload"),
             ("POST", "/music/delete"),
             ("POST", "/music/reorder"),
+            ("POST", "/music/calibration"),
             ("GET", "/diary"),
             ("GET", "/diary/<day>"),
             ("POST", "/diary/<day>"),

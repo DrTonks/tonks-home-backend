@@ -1,0 +1,306 @@
+"""Local-worker calibration queue. The uploaded audio, LRC and automatic mix
+envelope remain the fallback; a sidecar publishes a complete replacement pair.
+"""
+from base64 import b64decode
+from contextlib import closing
+from hashlib import sha256
+import json
+import logging
+import re
+import secrets
+import sqlite3
+import time
+
+from .lipsync import fingerprint, FPS, MAX_FRAMES
+from .lyrics import MAX_LYRICS_BYTES, decode_lyrics, normalize_lyrics
+from .recording_cues import RECORDINGS
+
+LOG = logging.getLogger(__name__)
+LEASE_SECONDS = 3600
+MAX_BODY = MAX_LYRICS_BYTES * 3 + 128 * 1024
+NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,245}\.(?:mp3|wav|ogg|flac|m4a|aac)", re.I | re.ASCII)
+TIME = re.compile(r"\[([0-9]{1,4}):([0-5]?[0-9])(?:[.:]([0-9]{1,3}))?\]")
+EXACT = re.compile(r"\[([0-9]{2}):([0-5][0-9])\.([0-9]{3})\](.*)")
+TAG = re.compile(r"\[(?:(?:ar|ti|al):[^\[\]\r\n]+|tonks-ai:[01])\]", re.I)
+MULTIPLE = re.compile(r"[,，、/&＆;；×]|\s+(?:feat\.?|featuring|ft\.?|x|and)\s+", re.I)
+
+
+class Conflict(Exception):
+    """The request names an expired task or a different recording."""
+
+
+def source_timeline(raw):
+    """Match lyric_studio's credit filtering without changing the original LRC or its hash."""
+    return normalize_lyrics("source.lrc", raw).decode("utf-8")
+
+
+def eligible(song, raw):
+    if not raw or MULTIPLE.search(song.get("artist") or ""):
+        return False
+    try:
+        source = source_timeline(raw)
+    except ValueError:
+        return False
+    return (TIME.search(source) is not None and "[tonks-duet-" not in source.lower()
+            and not re.search(r"\[offset:\s*[+-]?0*[1-9]", source, re.I)
+            and not any(MULTIPLE.search(a) for a in re.findall(r"\[ar:([^\]\n]*)\]", source, re.I)))
+
+
+def millis(tag):
+    m, s, fraction = tag[:3]
+    return (int(m) * 60 + int(s)) * 1000 + int((fraction or "").ljust(3, "0"))
+
+
+def original_rows(source):
+    """Mirror parseLRC / lyric_studio. Close bilingual timestamps merge only
+    in ordinary LRC, never across a rest or in a precise timeline.
+    """
+    entries = []
+    tags = []
+    for line in source.splitlines():
+        if TAG.fullmatch(line.strip()):
+            tags.append(line.strip())
+            continue
+        value = TIME.sub("", line).strip()
+        entries.extend((millis(tag), value) for tag in TIME.findall(line))
+        if len(entries) > 20000:
+            raise ValueError("too many cues")
+    exact = source.startswith("[tonks-srt:1]\n")
+    rows = {}
+    anchor = None
+    for start, value in sorted(entries, key=lambda item: item[0]):
+        if not exact and value and anchor is not None and start - anchor < 50 and rows[anchor]:
+            start = anchor
+        group = rows.setdefault(start, {})
+        if value:
+            group[value] = None
+        anchor = start
+    starts = list(rows)
+    result = []
+    for i, stamp in enumerate(starts):
+        if rows[stamp]:
+            following = starts[i + 1] if i + 1 < len(starts) else None
+            rest = following if following is not None and not rows[following] else None
+            result.append((stamp, list(rows[stamp]), rest))
+    return tags, result
+
+
+def validate_result(raw, body, count):
+    """Only time edits are permitted. Empty stamps delimit real rests."""
+    text, encoded = body.get("lyrics"), body.get("frames")
+    if not isinstance(text, str) or not isinstance(encoded, str) or len(encoded) > 2 * MAX_FRAMES:
+        raise ValueError("missing or invalid result")
+    frames = b64decode(encoded, validate=True)
+    if not frames or abs(len(frames) - count) > 1:
+        raise ValueError("expected a 24 Hz envelope matching the recording")
+    frames = frames[:count].ljust(count, b"\0")
+    tags, original = original_rows(source_timeline(raw))
+    result = decode_lyrics(text.encode("utf-8"))
+    lines = result.strip().split("\n")
+    header = ["[tonks-srt:1]", *tags]
+    if lines[:len(header)] != header:
+        raise ValueError("missing precise timestamps or changed metadata")
+    slots = {}
+    previous = -1
+    for line in lines[len(header):]:
+        match = EXACT.fullmatch(line)
+        if not match or TIME.search(match[4]):
+            raise ValueError("invalid precise timeline")
+        stamp = millis(match.groups())
+        value = match[4].strip()
+        if (stamp < previous or stamp * FPS > count * 1000 + FPS
+                or (stamp == previous and (not value or not slots[stamp]))):
+            raise ValueError("unordered or out-of-bounds timestamps")
+        group = slots.setdefault(stamp, [])
+        if value:
+            group.append(value)
+        previous = stamp
+    actual = [(a, b, words) for (a, words), b in zip(slots.items(), list(slots)[1:]) if words]
+    if not actual or len(actual) != len(original) or slots[previous]:
+        raise ValueError("missing lyrics or final end stamp")
+    review = body.get("review", True)
+    if type(review) is not bool:
+        raise ValueError("invalid review flag")
+    # A job may not drive the mouth using background singers between cues.
+    allowed = bytearray(count)
+    for (a, b, lines), (start, wanted, rest) in zip(actual, original):
+        if lines != wanted:
+            raise ValueError("lyrics or translations changed")
+        if abs(start - a) > 1000 or (rest is not None and b > rest):
+            review = True
+        first = (a * FPS + 999) // 1000
+        stop = min(count, (b * FPS + 999) // 1000)
+        if stop <= first:
+            raise ValueError("cue shorter than a playable frame")
+        allowed[first:stop] = frames[first:stop]
+        if not any(allowed[first:stop]):
+            review = True
+    if not any(allowed) or allowed != frames:
+        raise ValueError("empty voice or mouth movement during a rest")
+    return result.encode("utf-8"), frames, "review" if review else "active"
+
+
+def digest(*parts):
+    return sha256("\0".join(parts).encode()).hexdigest()[:32]
+
+
+class Calibration:
+    def __init__(self, cache, bundled):
+        self.cache = cache
+        self.db = cache.db.with_name("calibration.sqlite3")
+        self.bundled = bundled
+
+    def source(self, name):
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name in RECORDINGS or name in self.bundled:
+            return None
+        audio = fingerprint(self.cache.music / name)
+        lyrics = fingerprint(self.cache.music / (name + ".lrc"))
+        return digest(name, audio, lyrics) if audio and lyrics else None
+
+    def mark_upload(self, song, raw):
+        if eligible(song, raw):
+            source = self.source(song["filename"])
+            if source:
+                # This private marker is committed atomically with the upload.
+                song["_calibrationSource"] = source
+
+    def _active(self, name=None):
+        """Read only. Failure of the optional sidecar must not block playback."""
+        if not self.db.is_file():
+            return []
+        query = "SELECT name,source,base,version" + (",lyrics,frames" if name else "")
+        query += " FROM jobs WHERE status='active'" + (" AND name=?" if name else "")
+        try:
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+                return db.execute(query, (name,) if name else ()).fetchall()
+        except sqlite3.Error as exc:
+            LOG.warning("Calibration unavailable: %s", exc)
+            return []
+
+    def versions(self, metadata):
+        return {name: version for name, source, base, version in self._active()
+                if name in metadata and base == metadata[name][0] and source == self.source(name)}
+
+    def read(self, name, base=None):
+        if not name:
+            return None
+        for _, source, expected, version, text, frames in self._active(name):
+            if source != self.source(name):
+                continue
+            if base == expected or (base is None and self.cache.matches_version(name, expected)):
+                return version, text, frames
+        return None
+
+    def forget(self, name):
+        if self.db.is_file():
+            try:
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("DELETE FROM jobs WHERE name=?", (name,))
+            except sqlite3.Error as exc:
+                LOG.warning("Could not forget calibration: %s", exc)
+
+    def _source_text(self, name):
+        with (self.cache.music / (name + ".lrc")).open("rb") as f:
+            return f.read(MAX_LYRICS_BYTES + 1)
+
+    def _jobs(self, db, action, requested):
+        tracks = json.loads(self.cache.data_file.read_text(encoding="utf-8")).get("music_files", [])
+        current = self.cache.metadata()
+        now = int(time.time())
+        for song in tracks:
+            name = song.get("filename", "")
+            if action not in ("list", "claim") and name != requested:
+                continue
+            source = self.source(name)
+            if not source:
+                continue
+            base, duration = current.get(name, ("", 0))
+            row = db.execute("SELECT status,version,lease,expires FROM jobs WHERE name=? AND source=? "
+                             "AND (base=? OR status='disabled')", (name, source, base)).fetchone()
+            status = "pending" if source == song.get("_calibrationSource") else "available"
+            if not base:
+                status = "waiting"
+            version = digest(source, base, status)
+            lease, expires = None, 0
+            if row and base:
+                status, version, lease, expires = row
+                if status == "working" and expires <= now:
+                    status = "pending"
+            if action == "claim" and status != "pending":
+                continue
+            if not row and status in ("waiting", "available"):
+                try:
+                    if not eligible(song, self._source_text(name)):
+                        continue
+                except OSError:
+                    continue
+            job = dict(filename=name, title=song.get("title") or "", artist=song.get("artist") or "",
+                       status=status, version=version, frameCount=round(duration * FPS))
+            if status == "working":
+                job["leaseUntil"] = expires
+            yield job, source, base, lease
+
+    def dispatch(self, body):
+        action = body.get("action")
+        if action not in ("claim", "list", "enqueue", "submit", "fail", "retry", "approve", "disable"):
+            raise ValueError("unknown calibration action")
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+                name TEXT PRIMARY KEY, source TEXT NOT NULL, base TEXT NOT NULL,
+                version TEXT NOT NULL, status TEXT NOT NULL, lease TEXT, expires INTEGER,
+                lyrics BLOB, frames BLOB)""")
+            # A different process can poll at the same time. Never hold the
+            # playlist lock while hashing audio or processing a worker result.
+            if action != "list":
+                db.execute("BEGIN IMMEDIATE")
+            jobs = self._jobs(db, action, body.get("filename"))
+            if action == "list":
+                return {"jobs": [job for job, *_ in jobs]}
+            item = next(jobs, None)
+            if item is None:
+                if action == "claim":
+                    return {"job": None}
+                raise Conflict("recording no longer eligible")
+            job, source, base, token = item
+            name = job["filename"]
+            status = job["status"]
+            if action != "claim" and body.get("version") != job["version"]:
+                raise Conflict("stale calibration version")
+            version = secrets.token_hex(16)
+            result = {}
+            lease = expires = lyrics = frames = None
+            if action == "claim":
+                lease, expires = secrets.token_hex(16), int(time.time()) + LEASE_SECONDS
+                with (self.cache.music / name).open("rb") as f:
+                    h = sha256()
+                    for block in iter(lambda: f.read(262144), b""):
+                        h.update(block)
+                status = "working"
+                result["job"] = dict(job, status=status, version=version, lease=lease, leaseUntil=expires,
+                                     audioSha256=h.hexdigest(), lyricsSha256=sha256(self._source_text(name)).hexdigest())
+            elif action in ("submit", "fail"):
+                if status != "working" or body.get("lease") != token:
+                    raise Conflict("stale calibration lease")
+                status = "failed"
+                if action == "submit":
+                    lyrics, frames, status = validate_result(self._source_text(name), body, job["frameCount"])
+            elif action == "approve" and status == "review":
+                status = "active"
+                lyrics, frames = db.execute("SELECT lyrics,frames FROM jobs WHERE name=?", (name,)).fetchone()
+            elif action == "enqueue" and status == "available":
+                status = "pending"
+            elif action == "retry" and status in ("review", "failed", "disabled"):
+                status = "pending"
+            elif action == "disable" and status not in ("available", "waiting", "disabled"):
+                status = "disabled"
+            else:
+                raise Conflict("action not allowed for current calibration status")
+            if (source != self.source(name) or not self.cache.matches_version(name, base)
+                    or name not in self.cache.names()):
+                raise Conflict("source changed")
+            db.execute("""INSERT OR REPLACE INTO jobs
+                          (name,source,base,version,status,lease,expires,lyrics,frames)
+                          VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (name, source, base, version, status, lease, expires, lyrics, frames))
+            return result or {"status": status, "version": version}

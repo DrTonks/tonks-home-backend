@@ -3,9 +3,11 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sleepy_app.common.responses as u
 from flask import Response, redirect, request, send_from_directory
 from sleepy_app.media.lipsync import LipSync
+from sleepy_app.media.calibration import Calibration, Conflict, MAX_BODY
 from sleepy_app.media.recording_cues import calibrated_lyrics
 from sleepy_app.media.lyrics import MAX_LYRICS_BYTES, normalize_lyrics
 from werkzeug.utils import secure_filename
@@ -52,6 +54,7 @@ class MediaService:
     def __init__(self, runtime):
         self.runtime = runtime
         self.lipsync = LipSync(runtime.MUSIC_DIR, runtime.d.filename)
+        self.calibration = Calibration(self.lipsync, BUNDLED)
 
     def serve_image(self, filename):
         """提供博客项目/时光机图片"""
@@ -74,12 +77,16 @@ class MediaService:
         music_files = self.runtime.d.data.get('music_files', [])
         result = []
         metadata = self.lipsync.metadata()
+        versions_by_name = self.calibration.versions(metadata)
         for m in music_files:
             item = dict(m)
             item.pop('_promotedVersion', None)
+            item.pop('_calibrationSource', None)
             fname = os.path.basename(m.get('filename', ''))
             item['hasLyrics'] = bool(fname) and os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, fname + '.lrc'))
             item['lipSyncVersion'], item['durationSeconds'] = metadata.get(fname, (None, None))
+            if fname in versions_by_name:
+                item['lyricsVersion'] = item['lipSyncVersion'] = versions_by_name[fname]
             item['hasLipSync'] = fname in metadata
             cover_name = os.path.basename(m.get('cover', ''))
             item['coverVersion'] = self._cover_version(cover_name)
@@ -123,6 +130,10 @@ class MediaService:
     def music_lipsync(self, filename):
         """Serve one frame per byte at 24 Hz. Public reads cannot start analysis."""
         row = self.lipsync.read(filename)
+        if row:
+            active = self.calibration.read(filename, row[0])
+            if active:
+                row = active[0], active[2]
         version = request.args.get('v')
         if row is None or (version is not None and version != row[0]):
             return Response(status=404, headers={'Cache-Control': 'no-store'})
@@ -142,13 +153,45 @@ class MediaService:
         lrc_name = safe_name + '.lrc'
         if not os.path.isfile(os.path.join(self.runtime.MUSIC_DIR, lrc_name)):
             return self.runtime.common_security.reterr(code='not found', message=f'lyrics not found: {safe_name}')
-        calibrated = calibrated_lyrics(safe_name, self.runtime.MUSIC_DIR, self.lipsync)
+        active = self.calibration.read(safe_name)
+        version = request.args.get('v')
+        if version is not None and (not active or version != active[0]):
+            return Response(status=404, headers={'Cache-Control': 'no-store'})
+        calibrated = active[1] if active else calibrated_lyrics(safe_name, self.runtime.MUSIC_DIR, self.lipsync)
         if calibrated is not None:
             response = Response(calibrated, mimetype='text/plain')
             response.cache_control.no_cache = True
             response.add_etag()
             return response.make_conditional(request)
         return send_from_directory(self.runtime.MUSIC_DIR, lrc_name, mimetype='text/plain', conditional=True)
+
+
+    def music_calibration(self):
+        """Private pull API. Never send the admin credential to the download URLs."""
+        auth_err = self.runtime.common_security.require_admin()
+        if auth_err:
+            return auth_err
+        try:
+            if not request.is_json or (request.content_length or 0) > MAX_BODY:
+                raise ValueError('expected a bounded JSON object')
+            raw = request.stream.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise ValueError('calibration payload too large')
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError('invalid JSON') from exc
+            if not isinstance(body, dict):
+                raise ValueError('expected a JSON object')
+            result = self.calibration.dispatch(body)
+        except Conflict as exc:
+            return self.runtime.common_security.reterr(code='conflict', message=str(exc))
+        except (UnicodeError, ValueError) as exc:
+            return self.runtime.common_security.reterr(code='bad request', message=str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            u.warning(f'Music calibration unavailable: {exc}')
+            return self.runtime.common_security.reterr(code='server error', message='calibration unavailable')
+        return u.format_dict({'success': True, **result})
 
 
     def _cover_version(self, name):
@@ -404,6 +447,7 @@ class MediaService:
                 new_entry['versionOf'] = parent
             if cover_name:
                 new_entry['cover'] = cover_name
+            self.calibration.mark_upload(new_entry, lyrics)
             # The newest song gets slot 01. Extra recordings retain the
             # existing queue slot and their upload order within the group.
             if parent:
@@ -516,6 +560,7 @@ class MediaService:
             u.error(f'Failed to delete lyrics file: {e}')
 
         self.remove_music_cover_files(safe_name)
+        self.calibration.forget(safe_name)
         self.lipsync.wake.set()
 
         u.info(f'Music deleted: {safe_name}')

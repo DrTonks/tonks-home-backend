@@ -1,0 +1,252 @@
+"""Public reads remain reversible, private worker leases never cross recordings."""
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sleepy_app.app import create_app
+from sleepy_app.config import Paths
+from sleepy_app.media import calibration, lipsync, recording_cues
+
+API = "/music/calibration"
+ADMIN = {"X-Admin-Secret": "test-admin"}
+LRC = "[ar:艺人]\n[00:01]A\n[00:01.025]译文\n[00:03]B\n"
+PRECISE = "[tonks-srt:1]\n[ar:艺人]\n[00:01.000]A\n[00:01.000]译文\n[00:02.000]\n[00:03.000]B\n[00:04.000]\n"
+MOUTH = bytes(24) + bytes([50]) * 24 + bytes(24) + bytes([150]) * 24
+BASE = bytes([99]) * 96
+
+
+class CalibrationTests(unittest.TestCase):
+    def start_patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = {"SLEEPY_DATA_DIR": tmp.name, "SLEEPY_ADMIN_SECRET": ADMIN["X-Admin-Secret"],
+                    "SLEEPY_ENV_FILE": str(Path(tmp.name) / "absent.env")}
+        self.start_patch(patch.dict(os.environ, settings, clear=True))
+        self.start_patch(patch.object(lipsync, "generate", return_value=BASE))
+        paths = Paths.from_env()
+        paths.data_file.write_text('{"music_files":[]}', encoding="utf-8")
+        self.app = create_app(paths)
+        self.client = self.app.test_client()
+        self.media = self.app.extensions["sleepy_runtime"].media_service
+        self.cache = self.media.lipsync
+
+    def post(self, action, **kwargs):
+        with self.app.test_client() as client:
+            res = client.post(API, json=dict(action=action, **kwargs), headers=ADMIN)
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.cache_control.no_store)
+            return res.get_json()
+
+    def upload(self, lrc=LRC, artist="artist", parent=""):
+        data = {"artist": artist, "file": (BytesIO(b"clip"), "test.mp3"), "versionOf": parent}
+        if lrc is not None:
+            data["lyrics"] = BytesIO(lrc.encode()), "test.lrc"
+        res = self.client.post("/music/upload", headers=ADMIN, data=data).get_json()
+        self.assertTrue(res["success"])
+        return res["file"]["filename"]
+
+    def claim(self):
+        self.assertEqual(self.cache.sync(), 0)
+        return self.post("claim")["job"]
+
+    def submit(self, job, **changes):
+        body = {k: job[k] for k in ("filename", "version", "lease")}
+        body.update(lyrics=PRECISE, frames=b64encode(MOUTH).decode(), review=False)
+        body.update(changes)
+        return self.post("submit", **body)
+
+    def read(self, path, status=200):
+        with self.client.get("/music/" + path) as res:
+            self.assertEqual(res.status_code, status)
+            return res.get_data()
+
+    def test_worker_activation_disable_and_private_job_fields(self):
+        name = self.upload()
+        self.assertEqual(self.post("list")["jobs"][0]["status"], "waiting")
+        self.assertIsNone(self.post("claim")["job"])
+        job = self.claim()
+        base = self.cache.versions()[name]
+        self.assertEqual(job["frameCount"], len(BASE))
+        self.assertEqual(job["audioSha256"], sha256(self.read(name)).hexdigest())
+        self.assertEqual(job["lyricsSha256"], sha256(self.read("lyrics/" + name)).hexdigest())
+        self.assertNotIn("lease", self.post("list")["jobs"][0])
+        self.assertNotIn("_calibrationSource", self.read("list").decode())
+        self.assertNotIn(job["lease"], self.read("list").decode())
+        self.assertIsNone(self.post("claim")["job"])
+        self.assertEqual(self.submit(job, lease="bogus")["code"], "conflict")
+        active = self.submit(job)
+        self.assertEqual(active["status"], "active")
+        self.assertEqual(self.submit(job)["code"], "conflict")
+        version = json.loads(self.read("list"))["music"][0]["lipSyncVersion"]
+        self.assertEqual(version, active["version"])
+        self.assertEqual(json.loads(self.read("list"))["music"][0]["lyricsVersion"], version)
+        self.assertNotEqual(base, version)
+        self.read(f"lipsync/{name}?v={base}", 404)
+        self.assertEqual(self.read(f"lipsync/{name}?v={version}"), MOUTH)
+        self.assertEqual(self.read(f"lyrics/{name}?v={version}").decode(), PRECISE)
+        self.read(f"lyrics/{name}?v={base}", 404)
+        self.assertEqual(self.read("lyrics/" + name).decode(), PRECISE)
+        self.assertEqual((self.cache.music / (name + ".lrc")).read_text(encoding="utf-8"), LRC)
+        self.assertEqual(self.cache.read(name)[1], BASE)
+        self.assertEqual(self.post("disable", filename=name, version=version)["status"], "disabled")
+        self.assertIsNone(self.post("claim")["job"])
+        self.assertNotIn("lyricsVersion", json.loads(self.read("list"))["music"][0])
+        stale = self.client.get(f"/music/lyrics/{name}?v={version}")
+        self.assertEqual(stale.status_code, 404)
+        self.assertTrue(stale.cache_control.no_store)
+        self.assertEqual(self.read(f"lyrics/{name}?source={version}").decode(), LRC)
+        self.read(f"lipsync/{name}?v={version}", 404)
+        self.assertEqual(self.read(f"lipsync/{name}?v={base}"), BASE)
+        self.assertEqual(self.read("lyrics/" + name).decode(), LRC)
+
+    def test_lease_conflict_and_review_workflow(self):
+        name = self.upload()
+        self.cache.sync()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [item["job"] for item in pool.map(self.post, ["claim"] * 4) if item["job"]]
+        self.assertEqual(len(jobs), 1)
+        old = jobs[0]
+        with patch.object(calibration.time, "time", return_value=old["leaseUntil"] + 5):
+            self.assertEqual(self.submit(old)["code"], "conflict")
+            new = self.post("claim")["job"]
+        self.assertNotEqual(old["version"], new["version"])
+        self.assertNotEqual(old["lease"], new["lease"])
+        self.assertEqual(self.submit(old)["code"], "conflict")
+        result = self.submit(new, review=True)
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(self.read("lipsync/" + name), BASE)
+        self.assertEqual(self.read("lyrics/" + name).decode(), LRC)
+        first = result["version"]
+        self.assertEqual(self.post("retry", filename=name, version=first)["status"], "pending")
+        second = self.submit(self.claim(), review=True)["version"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.post("approve", filename=name, version=first)["code"], "conflict")
+        self.assertEqual(self.post("approve", filename=name, version=second)["status"], "active")
+        self.assertEqual(self.read("lipsync/" + name), MOUTH)
+
+    def test_only_new_solo_recordings_are_queued(self):
+        legacy = self.upload()
+        songs = json.loads(self.cache.data_file.read_bytes())["music_files"]
+        songs[0].pop("_calibrationSource")
+        self.cache.data_file.write_text(json.dumps({"music_files": songs}), encoding="utf-8")
+        self.upload(None)
+        self.upload(artist="七草日花,阿肆")
+        self.upload("[ar:甲，乙]\n[00:00]A")
+        self.upload("[tonks-duet-v1:e30=]\n" + LRC)
+        self.upload("[offset:+32]\n" + LRC)
+        fixed = self.upload()
+        self.start_patch(patch.dict(recording_cues.RECORDINGS, {fixed: ("v", "hash", ())}))
+        bundled = self.upload()
+        self.start_patch(patch.dict(self.media.calibration.bundled, {bundled: {}}))
+        child = self.upload(artist="different", parent=legacy)
+        job = self.claim()
+        self.assertEqual(job["filename"], child)
+        self.assertIsNone(self.post("claim")["job"])
+        self.assertEqual(self.submit(job, filename=legacy)["code"], "conflict")
+        current = {j["filename"]: j for j in self.post("list")["jobs"]}
+        self.assertEqual(set(current), {child, legacy})
+        self.assertEqual(current[legacy]["status"], "available")
+        self.assertEqual(self.post("enqueue", filename=legacy, version=current[legacy]["version"])["status"], "pending")
+        self.assertEqual(self.claim()["filename"], legacy)
+
+    def test_replacement_or_deletion_invalidates_pair_and_claim(self):
+        name = self.upload()
+        job = self.claim()
+        active = self.submit(job)
+        (self.cache.music / (name + ".lrc")).write_bytes(b"[00:01.000]changed")
+        self.assertEqual(self.read("lyrics/" + name), b"[00:01.000]changed")
+        self.assertEqual(self.read("lipsync/" + name), BASE)
+        self.assertEqual(self.post("disable", filename=name, version=active["version"])["code"], "conflict")
+        self.assertIsNone(self.claim())
+        other = self.upload()
+        pending = self.claim()
+        (self.cache.music / other).write_bytes(b"other source")
+        self.assertEqual(self.submit(pending)["code"], "conflict")
+        self.assertIsNone(self.claim())
+        fresh = self.upload()
+        lease = self.claim()
+        self.assertTrue(self.client.post("/music/delete", headers=ADMIN, json={"filename": fresh}).get_json()["success"])
+        self.assertEqual(self.submit(lease)["code"], "conflict")
+        self.assertNotIn(fresh, [j["filename"] for j in self.post("list")["jobs"]])
+
+    def test_validation_fail_retry_and_no_partial_writes(self):
+        name = self.upload()
+        job = self.claim()
+        for wrong in [dict(lyrics=PRECISE.replace("译文", "改写")),
+                      dict(lyrics=PRECISE.replace("艺人", "无")),
+                      dict(lyrics=PRECISE.replace("02.000", "03.100")),
+                      dict(lyrics=PRECISE.replace("04.000", "04.250")),
+                      dict(lyrics=PRECISE.replace("[00:04.000]", "")),
+                      dict(lyrics=PRECISE.replace("A", "[00:00.200]A")),
+                      dict(lyrics="text"), dict(review="no"), dict(frames="junk!"),
+                      dict(frames=b64encode(bytes(96)).decode()),
+                      dict(frames=b64encode(BASE).decode()),
+                      dict(frames=b64encode(MOUTH[:-2]).decode())]:
+            with self.subTest(fields=list(wrong)):
+                self.assertEqual(self.submit(job, **wrong)["code"], "bad request")
+        self.assertEqual(self.read("lipsync/" + name), BASE)
+        self.assertEqual(self.read("lyrics/" + name).decode(), LRC)
+        fail = self.post("fail", filename=name, version=job["version"], lease=job["lease"])
+        self.assertEqual(fail["status"], "failed")
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.post("retry", filename=name, version=fail["version"])["status"], "pending")
+        self.assertEqual(self.submit(self.claim(), frames=b64encode(MOUTH[:-1]).decode())["status"], "active")
+        self.assertEqual(self.read("lipsync/" + name), MOUTH[:-1] + b"\0")
+
+    def test_server_demands_review_for_silent_cue_or_large_start_drift(self):
+        self.upload()
+        job = self.claim()
+        quiet = b64encode(MOUTH[:72] + bytes(24)).decode()
+        self.assertEqual(self.submit(job, frames=quiet)["status"], "review")
+        self.upload()
+        shifted = PRECISE.replace("[00:02.000]\n[00:03.000]", "[00:01.900]")
+        self.assertEqual(self.submit(self.claim(), lyrics=shifted)["status"], "review")
+        self.upload(lrc=PRECISE)
+        dropped = PRECISE.replace("[00:02.000]\n", "")
+        self.assertEqual(self.submit(self.claim(), lyrics=dropped)["status"], "review")
+
+    def test_legacy_timed_credits_filtered_only_for_calibration(self):
+        name, credit_only = self.upload(), self.upload()
+        # Simulate a library from before upload-time filtering and automatic jobs.
+        songs = json.loads(self.cache.data_file.read_bytes())["music_files"]
+        for song in songs:
+            song.pop("_calibrationSource")
+        self.cache.data_file.write_text(json.dumps({"music_files": songs}), encoding="utf-8")
+        credits = "[00:00.100]Composer: old\n[00:00.250]作词：某人\n"
+        source = (credits + LRC).encode()
+        path = self.cache.music / (name + ".lrc")
+        path.write_bytes(source)
+        (self.cache.music / (credit_only + ".lrc")).write_bytes(credits.encode())
+        self.assertIsNone(self.claim())
+        jobs = self.post("list")["jobs"]
+        self.assertEqual([(j["filename"], j["status"]) for j in jobs], [(name, "available")])
+        self.assertEqual(self.post("enqueue", filename=name, version=jobs[0]["version"])["status"], "pending")
+        job = self.claim()
+        self.assertEqual(job["lyricsSha256"], sha256(source).hexdigest())
+        self.assertEqual(self.read("lyrics/" + name), source)
+        active = self.submit(job)
+        self.assertEqual(active["status"], "active")
+        self.assertEqual(self.read("lyrics/" + name), PRECISE.encode())
+        self.assertEqual(path.read_bytes(), source)
+        self.assertEqual(self.post("disable", filename=name, version=active["version"])["status"], "disabled")
+        self.assertEqual(self.read("lyrics/" + name), source)
+
+    def test_private_only_and_bounded_json(self):
+        for action in ("list", "claim", "submit", "fail", "retry", "disable", "approve", "enqueue"):
+            res = self.client.post(API, json={"action": action})
+            self.assertEqual(res.get_json()["code"], "not authorized")
+        for raw in (b"bad", b"[]", b"{}", b"x" * (calibration.MAX_BODY + 1)):
+            res = self.client.post(API, headers=ADMIN, content_type="application/json", data=raw)
+            self.assertEqual(res.get_json()["code"], "bad request")
+        self.assertFalse(self.media.calibration.db.exists())

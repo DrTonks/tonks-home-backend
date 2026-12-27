@@ -50,6 +50,7 @@ def create_app(paths=None):
     app.add_url_rule('/music/cover/upload', endpoint='music_cover_upload', view_func=runtime.media_service.music_cover_upload, **{'methods': ['POST']})
     app.add_url_rule('/music/upload', endpoint='music_upload', view_func=runtime.media_service.music_upload, **{'methods': ['POST']})
     app.add_url_rule('/music/delete', endpoint='music_delete', view_func=runtime.media_service.music_delete, **{'methods': ['POST']})
+    app.add_url_rule('/music/calibration', endpoint='music_calibration', view_func=runtime.media_service.music_calibration, methods=['POST'])
     app.add_url_rule('/music/reorder', endpoint='music_reorder', view_func=runtime.media_service.music_reorder, **{'methods': ['POST']})
     app.add_url_rule('/pet/recommendations', endpoint='pet_recommendations', view_func=runtime.personal_recommendations.pet_recommendations, **{'methods': ['GET', 'POST']})
     app.add_url_rule('/pet/recommendations/<int:recommendation_id>', endpoint='delete_pet_recommendation', view_func=runtime.personal_recommendations.delete_pet_recommendation, **{'methods': ['DELETE']})
