@@ -26,17 +26,24 @@ class Character:
     voice_env: str
     default_voice: str
     phone_style: str
+    quiet_seconds: int
+    followup_seconds: int
+    followup_style: str
 
 
 # Keep all role-specific choices together. Never build a file path or a voice from request data.
 CHARACTERS = {
     "nichika": Character(
         "nichika.md", "NICHIKA_VOICE_ID", "b3757a5a71ba4078be1e25b446190975",
-        "用轻快、坦率的日语。可以有一点犹豫或吐槽，不要用刻意的偶像腔。"),
+        "用轻快、坦率的日语。可以有一点犹豫或吐槽，不要用刻意的偶像腔。",
+        quiet_seconds=10, followup_seconds=20,
+        followup_style="带一点好奇，接着刚才的具体细节问个容易回答的小问题。"),
     "priestess": Character(
         "static.md", "PRIESTESS_VOICE_ID", "19f22e57341749dd8927ede8f3b03766",
         "日语语气平静、亲近，留一点余韵。自称用「私」，可以省略时就省略。"
-        "偶尔用「そうね」「かしら」这样的自然口吻，不要固定句尾，也不要讲成独白。"),
+        "偶尔用「そうね」「かしら」这样的自然口吻，不要固定句尾，也不要讲成独白。",
+        quiet_seconds=12, followup_seconds=23,
+        followup_style="留一点停顿，平静地接住刚才的话题，也可以轻声表示愿意继续听。"),
 }
 
 POSES = {"wait", "smile1", "smile3", "surp1", "think1"}
@@ -210,8 +217,9 @@ class Dialogue:
         if followup:
             if not phone or not self._turns or user_text or occasion is not None:
                 raise ValueError("invalid_followup")
-            prompt = ("<silence_event>对方暂时没说话，用一句轻松的短句接住刚才的话题，"
-                      "或者轻声确认还在听吗。不要假装收到了新消息，不猜原因、不催促。"
+            prompt = ("<silence_event>对方暂时没说话，只说一句简短的话。"
+                      f"{self.character.followup_style}"
+                      "若还没有具体话题，可轻声确认对方是否还在听。不要假装收到了新消息，不猜原因、不催促。"
                       "仍按电话格式输出日语、中文意译和动作。</silence_event>")
         elif occasion is not None:
             if (not phone or self._turns or user_text.strip() or not isinstance(occasion, str)

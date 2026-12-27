@@ -35,6 +35,22 @@ class SilenceTests(unittest.TestCase):
             self.now += .04
         return events
 
+    def test_role_specific_thresholds_and_one_prompt(self):
+        for name, cue, ask in [('nichika', 10, 20), ('priestess', 12, 23)]:
+            with self.subTest(name=name):
+                self.gate = duplex._Silence()
+                self.gate.role = engine.CHARACTERS[name]
+                self.send(presence())
+                self.gate.pending = 'r0'
+                self.send(played('r0'))
+                self.assertEqual(self.advance((cue - 1) * 25), [])
+                self.assertEqual(self.advance(50), ['quiet'])
+                self.assertEqual(self.advance((ask - cue - 2) * 25), [])
+                self.assertEqual(self.advance(50), ['ask'])
+                self.gate.pending = 'r1'
+                self.send(played('r1'))
+                self.assertEqual(self.advance(620), [])
+
     def test_needs_matching_ack_and_live_pcm(self):
         self.send(presence())
         self.send(played('r0'))  # Premature
@@ -143,9 +159,10 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
 
     async def wait_for_prompt(self):
         await self.finish('r0')
-        await self.advance(11)
+        role = self.source.silence.role
+        await self.advance(role.quiet_seconds + 1)
         await self.browser.expect('quiet')
-        await self.advance(10)
+        await self.advance(role.followup_seconds - role.quiet_seconds)
         self.assertTrue((await self.browser.expect('thinking'))['followup'])
 
     async def test_plays_once_and_still_expires_at_original_45_seconds(self):
@@ -154,6 +171,8 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.expect('text')
         await self.browser.expect('done')
         self.assertIn('七草日花', self.history[-1][0]['content'])
+        self.assertIn(engine.CHARACTERS['nichika'].followup_style, self.history[-1][-1]['content'])
+        self.assertNotIn(engine.CHARACTERS['priestess'].followup_style, str(self.history))
         self.assertIn('<silence_event>', self.history[-1][-1]['content'])
         await self.finish('r1')
         await self.advance(22)
@@ -184,7 +203,10 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
     async def test_priestess_question_can_be_interrupted_by_speech(self):
         await self.open('priestess')
         self.block = True
+        self.assertIs(self.source.silence.role, engine.CHARACTERS['priestess'])
         await self.wait_for_prompt()
+        self.assertIn(engine.CHARACTERS['priestess'].followup_style, self.history[-1][-1]['content'])
+        self.assertNotIn(engine.CHARACTERS['nichika'].followup_style, str(self.history))
         await asyncio.wait_for(self.started.wait(), 1)
         self.assertIn('普瑞赛斯', self.history[-1][0]['content'])
         self.fish.emit('turn.interim', text=' ')
@@ -433,7 +455,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
             self.fish.emit('turn.interim', text='喂')
             await self.browser.expect('listening')
             self.fish.emit(event, **fields)
-            await asyncio.sleep(0)
+            await self.browser.expect('listening_end')
         await self.advance(11)
         await self.browser.expect('quiet')
         await self.advance(10)

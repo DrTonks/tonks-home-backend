@@ -10,7 +10,7 @@ import aiohttp
 from aiohttp import WSMsgType
 import msgpack
 
-from .engine import Dialogue
+from .engine import CHARACTERS, Dialogue
 
 URL = 'wss://api.fish.audio/v1/duplex/converse'
 MAX_CALL = 300
@@ -49,8 +49,7 @@ async def _until_first(*coroutines):
 
 class _Silence:
     """A single optional prompt after a played answer and a continuous live mic."""
-    CUE = 10
-    ASK = 20
+    role = CHARACTERS['nichika']
     MAX_GAP = .8
     GRACE = .15
     ASR_GRACE = .8
@@ -120,7 +119,7 @@ class _Silence:
             return
         # A few packets trickling through a broken connection are not silence.
         elapsed = min(now - self.started, self.frames * .04)
-        if elapsed >= self.ASK:
+        if elapsed >= self.role.followup_seconds:
             # Do not bill a prompt when speech is already in flight.
             clock = now if scheduler is None else scheduler
             if self.offer_at is None:
@@ -131,7 +130,7 @@ class _Silence:
             self.waiting = False
             self.followup = True
             return 'ask'
-        if elapsed >= self.CUE and not self.cued:
+        if elapsed >= self.role.quiet_seconds and not self.cued:
             self.cued = True
             return 'quiet'
 
@@ -254,6 +253,7 @@ async def bridge(source, fish, occasion, character, *, call_deadline=None):
     dialogue = Dialogue(character)
     role = dialogue.character
     silence = source.silence
+    silence.role = role  # The ticket selects the role before any presence/PCM is accepted.
     voice_id = model_id = ''
     microphone = source.microphone
 
@@ -436,6 +436,8 @@ async def bridge(source, fish, occasion, character, *, call_deadline=None):
                             if listening:
                                 listening = False
                                 silence.restart()
+                                if silence.aware:
+                                    await browser.send_json({'type': 'listening_end'})
                             continue
 
                         rid = active_id or (silence.pending if silence.aware else '')
