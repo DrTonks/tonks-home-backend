@@ -154,14 +154,17 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn(FAKE, record.read_text())
         self.assertTrue((record.parent / "studio/index.html").exists())
 
-    def test_suspect_timing_never_activates_automatically(self):
+    def test_timing_warnings_do_not_hold_valid_results(self):
         self.subtitles.write_bytes(b"[00:00.100]A\n[00:01.900]B\n")
         song = dict(filename=NAME, artist="voice")
         self.queue.mark_upload(song, self.subtitles.read_bytes())
         self.queue.cache.data_file.write_text(json.dumps({"music_files": [song]}))
         self.assertEqual(self.run_worker(), 0, self.log)
-        self.assertIn("review", self.log)
-        self.assertIsNone(self.queue.read(NAME))
+        self.assertIn("校准提示", self.log)
+        self.assertIn("active", self.log)
+        self.assertIsNotNone(self.queue.read(NAME))
+        self.assertEqual(self.actions, ["claim", "GET", "GET", "submit"])
+        self.assertFalse(any(p.is_dir() for p in self.work.iterdir()))
 
     def test_reject_stale_submission_without_second_mutation(self):
         self.stale = True

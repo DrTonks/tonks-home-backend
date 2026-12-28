@@ -165,15 +165,16 @@ def process(client, job, opts, folder):
     if (abs(len(frames) - count) > 1 or not any(frames) or len(lrc.encode()) > MAX_LYRICS
             or [r["lines"] for r in rows] != [r["lines"] for r in analysis["rows"]]):
         raise WorkerError("输出长度、歌词内容或口型无效")
-    review = (opts.review_all or bool(analysis["extra"])
-              or any(r["flags"] for r in analysis["rows"])
-              or bool(opts.model and analysis["aligned"] != len(rows)))
-    payload = dict(lyrics=lrc, frames=b64encode(frames).decode("ascii"), review=review)
+    # Alignment warnings are diagnostics. Unscored phrases use the player's
+    # fallback mouth cues and need not block the entire recording.
+    warnings = sum(bool(r["flags"]) for r in analysis["rows"])
+    if warnings or analysis["extra"]:
+        print("校准提示：标记行数", warnings, "额外发声区间", len(analysis["extra"]), flush=True)
+    payload = dict(lyrics=lrc, frames=b64encode(frames).decode("ascii"), review=opts.review_all)
     if analysis.get("performance", {}).get("rows"):
         payload["performance"] = analysis["performance"]
     # Catch a malformed export locally so the lease can be marked failed.
-    _, _, predicted = validate_result(lyrics.read_bytes(), payload, count)
-    payload["review"] = predicted == "review"
+    validate_result(lyrics.read_bytes(), payload, count)
     return payload
 
 
