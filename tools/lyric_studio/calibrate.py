@@ -135,6 +135,7 @@ def main():
     src.add_argument("--isolate", type=Path, help="可信本地 isolate.py 路径，需要两套已安装的权重")
     p.add_argument("--model", type=Path)
     p.add_argument("--language", choices=("en", "ja", "zh"))
+    p.add_argument("--phones", type=Path, help="本地 Charsiu 模型目录，自动识别中英文")
     p.add_argument("--title")
     p.add_argument("--focus", type=float, default=0, help="打开时定位到第几秒")
     p.add_argument("--out", type=Path, required=True, help="新的私有目录")
@@ -149,6 +150,9 @@ def main():
     if args.isolate:
         separate(args.mix, args.isolate, lead)
     data = analyze(args.mix, lead, args.lyrics, args.guide, args.model, args.language)
+    if args.phones:
+        from phonetics import analyze_phones
+        analyze_phones(data, lead, args.phones)
     save_tracks(data, out)
     render(data, out, args.title or args.mix.stem, args.mix, lead, args.focus)
     print(

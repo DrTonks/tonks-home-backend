@@ -380,6 +380,12 @@
           font-size: 12px;
         }
       }
+      #phonetics { margin: 8px 0; display:flex; gap:5px; flex-wrap:wrap; align-items:center }
+      #phonetics button { padding:4px 8px; line-height:1.4; text-align:center; font-size:14px }
+      #phonetics small { display:block; font-size:11px; color:var(--soft); font-family:monospace }
+      #phonetics .accent { color:var(--amber) }
+      #phonetics .active { border-color:var(--mint); background:#25443e }
+      #phonesNow { font-variant-numeric: tabular-nums; color:var(--mint); font-size:13px }
     </style>
   </head>
   <body>
@@ -425,6 +431,8 @@
           ><span class="gold">┆ 文本对齐建议</span><span class="grow"></span
           ><small>拖动两端调整选区</small>
         </div>
+        <div id="phonesNow"></div>
+        <div id="phonetics" aria-label="字词与音素试听"></div>
         <canvas id="detail" aria-label="局部波形，点击定位或拖动起止线"></canvas>
         <div class="row bar">
           <button id="play" class="primary">▶ 试听</button><button id="tail">听句尾</button

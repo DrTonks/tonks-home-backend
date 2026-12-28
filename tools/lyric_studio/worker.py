@@ -145,6 +145,8 @@ def process(client, job, opts, folder):
     out = folder / "studio"
     args = [sys.executable, "-B", str(HERE / "calibrate.py"), "--mix", str(mix),
             "--lyrics", str(lyrics), "--isolate", str(opts.isolate), "--out", str(out)]
+    if getattr(opts, "phones", None):
+        args += ["--phones", str(opts.phones)]
     if opts.model:
         args += ["--model", str(opts.model), "--language", opts.language]
 
@@ -167,6 +169,8 @@ def process(client, job, opts, folder):
               or any(r["flags"] for r in analysis["rows"])
               or bool(opts.model and analysis["aligned"] != len(rows)))
     payload = dict(lyrics=lrc, frames=b64encode(frames).decode("ascii"), review=review)
+    if analysis.get("performance", {}).get("rows"):
+        payload["performance"] = analysis["performance"]
     # Catch a malformed export locally so the lease can be marked failed.
     _, _, predicted = validate_result(lyrics.read_bytes(), payload, count)
     payload["review"] = predicted == "review"
@@ -255,6 +259,7 @@ def main(argv=None):
     p.add_argument("--api", required=True, help="https://站点/api 或 http://127.0.0.1:端口")
     p.add_argument("--work", required=True, type=Path, help="外部私有目录")
     p.add_argument("--isolate", required=True, type=Path, help="可信本地 isolate.py")
+    p.add_argument("--phones", type=Path, help="启用中英文逐音素对齐")
     p.add_argument("--model", type=Path, help="可选，本地 Whisper 目录")
     p.add_argument("--language", choices=("en", "ja", "zh"))
     p.add_argument("--ffmpeg", type=Path, help="可选，解码 M4A/AAC 的本地 FFmpeg")
@@ -270,6 +275,12 @@ def main(argv=None):
         p.error("本地模型目录和语言要一起指定")
     if not opts.isolate.is_file() or (opts.ffmpeg and not opts.ffmpeg.is_file()):
         p.error("找不到受信任的本机分离脚本或 FFmpeg")
+    if opts.phones:
+        opts.phones = opts.phones.resolve()
+        if len(opts.phones.parents) < 3 or not all(
+            (opts.phones / (lang + ext)).is_file() for lang in ("zh", "en") for ext in (".json", ".onnx")
+        ):
+            p.error("本机中英文发音模型或词表缺失")
     opts.work = opts.work.resolve()
     if opts.work.is_relative_to(HERE.parents[1]) or any(
         (d / ".git").exists() for d in (opts.work, *opts.work.parents)

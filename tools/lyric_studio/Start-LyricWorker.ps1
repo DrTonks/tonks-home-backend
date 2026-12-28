@@ -7,6 +7,7 @@ param(
     [ValidateSet('zh','en','ja')][string]$Language,
     [int]$Poll = 0,
     [int]$IdleSeconds = 0,
+    [switch]$Basic,
     [switch]$ReviewAll,
     [switch]$Check
 )
@@ -21,6 +22,17 @@ $Options = @($Worker, '--api', $Api, '--work', $Work, '--isolate', $Isolate,
 $Required = @($Worker, $Launcher, $Isolate, (Join-Path $Lab 'eclipse\.venv\Scripts\python.exe'),
               (Join-Path $Lab 'experiments\choir-check-1225\vocals.ckpt'),
               (Join-Path $Lab 'experiments\choir-check-1225\karaoke.ckpt'))
+$Phones = Join-Path $Lab 'eclipse\models\lyric-phones'
+if (!$Basic -and (Test-Path -LiteralPath $Phones -PathType Container)) {
+    $Options += @('--phones', $Phones)
+    $Required += @('zh.onnx','en.onnx','zh.json','en.json') | ForEach-Object { Join-Path $Phones $_ }
+    $Required += @( (Join-Path $Lab 'cache\lyric-phones\cmudict\data\cmudict.dict'),
+                    (Join-Path $Lab 'cache\lyric-phones\pypinyin\__init__.py'),
+                    (Join-Path $Lab 'cache\lyric-ort\onnxruntime\__init__.py') )
+    Write-Output 'Phonetic alignment: English / Mandarin (offline)'
+} else {
+    Write-Output 'Basic alignment only'
+}
 if ($Language) {
     $Model = Join-Path $Lab 'eclipse\models\openai\whisper-small'
     $Required += (Join-Path $Model 'model.safetensors')

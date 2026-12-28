@@ -80,7 +80,53 @@ function playlist(scroll = false) {
   $('prev').disabled = !active.some((n) => n < i)
   $('next').disabled = !active.some((n) => n > i)
 }
+// Keep the original measurements visible while editing line boundaries.
+let tokens = []
+let lastPhone
+function showWords(row) {
+  const host = $('phonetics')
+  host.replaceChildren()
+  tokens = []
+  lastPhone = undefined
+  $('phonesNow').textContent = ''
+  if (!data.performance) return
+  const accepted = data.performance.rows.some(([index]) => index === i)
+  const add = (start, end, text, label, accent, phones = []) => {
+    const b = put(host, 'button', text)
+    put(b, 'small', label)
+    b.classList.toggle('accent', !!accent)
+    b.title = clock(start) + ' – ' + clock(end)
+    b.onclick = () => play(Math.max(0, start-120), Math.min(duration, end+160))
+    tokens.push({b,start,end,phones})
+  }
+  const events = [...(row.words ?? [])]
+  for (const [start,end] of data.performance.breaths) {
+    if (start >= row.start - 850 && start < row.end + 360) events.push({start,end})
+  }
+  for (const word of events.sort((a,b) => a.start-b.start)) {
+    if (word.phones) add(word.start, word.end, word.text,
+      word.phones.map(p => p[2]).join(' '), word.accent, word.phones)
+    else add(word.start, word.end, '换气？', clock(word.start, false))
+  }
+  const summary = accepted ? '精校 · 金色表示重音候选' : '待复听 · 播放器使用基础口型'
+  $('phonesNow').textContent = summary
+  $('phonesNow').dataset.summary = summary
+}
+function highlightPhone() {
+  if (!data.performance) return
+  const token = tokens.find(t => pos >= t.start && pos < t.end)
+  const phone = token?.phones.find(p => pos >= p[0] && pos < p[1])
+  const active = phone ?? token ?? null
+  if (active === lastPhone) return
+  lastPhone = active
+  for (const t of tokens) t.b.classList.toggle('active', t === token)
+  const target = $('phonesNow')
+  target.textContent = target.dataset.summary + (phone
+    ? '　' + phone[2] + '　' + clock(phone[0]) + ' – ' + clock(phone[1])
+    : token ? '　疑似换气' : '　点击字词复听')
+}
 function draw() {
+  highlightPhone()
   const w = canvas.clientWidth,
     h = canvas.clientHeight,
     ratio = window.devicePixelRatio
@@ -281,6 +327,7 @@ function select(n, scroll = true) {
   message('')
   const r = rows[i],
     o = original[i]
+  showWords(o)
   $('text').textContent = o.lines[0]
   $('sub').textContent = o.lines.slice(1).join(' / ')
   $('flags').textContent = r.ok ? '✓ 已确认' : o.flags.join('　·　')
