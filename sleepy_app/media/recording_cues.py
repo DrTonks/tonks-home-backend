@@ -11,6 +11,17 @@ import re
 from sleepy_app.media.lyrics import _tag
 
 
+# Reviewed wordless lead in media milliseconds, keyed by the full audio SHA-256.
+# Never turn every detected voice in a rest into singing (choir, breaths, noise).
+# Cue boundaries must also fit a gap in the current aligned lyrics.
+VOCALISES = {
+    # Talking to the Moon, Nichika, wordless bridge.
+    "9a68c347c823dfe04d8d2918ddb24530ee915106678f4e344acd50ca213b4420": [
+        [160370, 163090, "round"], [163710, 165610, "round"],
+    ],
+}
+
+
 # filename -> (audio version, LRC fingerprint, measured phrase ends in ms).
 # Instrumental and backing-only gaps must also stop the mixed vocal envelope.
 RECORDINGS = {

@@ -14,7 +14,7 @@ import time
 
 from .lipsync import fingerprint, FPS, MAX_FRAMES
 from .lyrics import MAX_LYRICS_BYTES, decode_lyrics, normalize_lyrics
-from .recording_cues import RECORDINGS, calibrated_lyrics
+from .recording_cues import RECORDINGS, VOCALISES, calibrated_lyrics
 
 LOG = logging.getLogger(__name__)
 LEASE_SECONDS = 3600
@@ -99,11 +99,21 @@ def plain_lyrics(text):
     return b"".join(line for line in text.splitlines(keepends=True) if not line.startswith(VOICE_MARKER))
 
 
-def with_performance(text, performance, actual, count):
+def audio_digest(source):
+    h = sha256()
+    with source.open("rb") as stream:
+        for block in iter(lambda: stream.read(262144), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def with_performance(text, performance, actual, count, approved=()):
     """One bounded trailer travels atomically with the approved lyrics and envelope."""
     if performance is None:
         return text
-    if not isinstance(performance, dict) or set(performance) != {"rows", "breaths"}:
+    if not isinstance(performance, dict) or set(performance) - {"rows", "breaths", "vocalises"}:
+        raise ValueError("invalid performance")
+    if not {"rows", "breaths"} <= performance.keys():
         raise ValueError("invalid performance")
 
     def check(spans, lo, hi, shapes=False):
@@ -116,9 +126,14 @@ def with_performance(text, performance, actual, count):
                 raise ValueError("invalid performance interval")
             lo = span[1]
 
-    check(performance["breaths"], 0, (count * 1000 + FPS - 1) // FPS)
+    duration = (count * 1000 + FPS - 1) // FPS
+    check(performance["breaths"], 0, duration)
+    vocalises = performance.get("vocalises", [])
+    check(vocalises, 0, duration, True)
+    if len(vocalises) > len(approved):
+        raise ValueError("unapproved vocalise")
     rows = performance["rows"]
-    if not isinstance(rows, list) or not 0 < len(rows) <= len(actual):
+    if not isinstance(rows, list) or len(rows) > len(actual) or not (rows or vocalises):
         raise ValueError("invalid performance rows")
     breaths = performance["breaths"]
     starts = [a for a, _ in breaths]
@@ -144,6 +159,13 @@ def with_performance(text, performance, actual, count):
     for i, (start, end, _) in enumerate(actual):
         if i not in covered:
             exclude_breath(start, end)
+    for cue in vocalises:
+        start, end, _ = cue
+        if cue not in approved or not any(
+            left[1] <= start and end <= right[0] for left, right in zip(actual, actual[1:])
+        ):
+            raise ValueError("vocalise outside approved lyric gap")
+        exclude_breath(start, end)
     data = json.dumps(performance, separators=(",", ":")).encode("ascii")
     result = text.rstrip(b"\n") + b"\n" + VOICE_MARKER + data + b"]\n"
     if len(data) > 512 * 1024 or len(result) > MAX_LYRICS_BYTES:
@@ -151,7 +173,7 @@ def with_performance(text, performance, actual, count):
     return result
 
 
-def validate_result(raw, body, count):
+def validate_result(raw, body, count, approved=()):
     """Only time edits are permitted. Empty stamps delimit real rests."""
     text, encoded = body.get("lyrics"), body.get("frames")
     if not isinstance(text, str) or not isinstance(encoded, str) or len(encoded) > 2 * MAX_FRAMES:
@@ -189,7 +211,7 @@ def validate_result(raw, body, count):
     review = body.get("review", True)
     if type(review) is not bool:
         raise ValueError("invalid review flag")
-    # A job may not drive the mouth using background singers between cues.
+    # Unscored gaps stay silent. A reviewed wordless lead may only drive its own frames.
     allowed = bytearray(count)
     for (a, b, lines), (start, wanted, after_rest, rest) in zip(actual, original):
         if lines != wanted:
@@ -205,9 +227,17 @@ def validate_result(raw, body, count):
         if stop <= first:
             raise ValueError("cue shorter than a playable frame")
         allowed[first:stop] = frames[first:stop]
-    if not any(allowed) or allowed != frames:
-        raise ValueError("empty voice or mouth movement during a rest")
-    annotated = with_performance(result.encode("utf-8"), body.get("performance"), actual, count)
+    performance = body.get("performance")
+    annotated = with_performance(result.encode("utf-8"), performance, actual, count, approved)
+    if not any(allowed):
+        raise ValueError("empty voice")
+    for a, b, _ in (performance or {}).get("vocalises", []):
+        first, stop = (a * FPS + 999) // 1000, (b * FPS + 999) // 1000
+        if not any(frames[first:stop]):
+            raise ValueError("empty vocalise")
+        allowed[first:stop] = frames[first:stop]
+    if allowed != frames:
+        raise ValueError("mouth movement during a rest")
     return annotated, frames, "review" if review else "active"
 
 
@@ -365,19 +395,23 @@ class Calibration:
             lease = expires = lyrics = frames = None
             if action == "claim":
                 lease, expires = secrets.token_hex(16), int(time.time()) + LEASE_SECONDS
-                with (self.cache.music / name).open("rb") as f:
-                    h = sha256()
-                    for block in iter(lambda: f.read(262144), b""):
-                        h.update(block)
+                audio_sha = audio_digest(self.cache.music / name)
                 status = "working"
                 result["job"] = dict(job, status=status, version=version, lease=lease, leaseUntil=expires,
-                                     audioSha256=h.hexdigest(), lyricsSha256=sha256(self._source_text(name)).hexdigest())
+                                     audioSha256=audio_sha, lyricsSha256=sha256(self._source_text(name)).hexdigest())
+                if audio_sha in VOCALISES:
+                    result["job"]["vocalises"] = VOCALISES[audio_sha]
             elif action in ("submit", "fail"):
                 if status != "working" or body.get("lease") != token:
                     raise Conflict("stale calibration lease")
                 status = "failed"
                 if action == "submit":
-                    lyrics, frames, status = validate_result(self._source_text(name), body, job["frameCount"])
+                    # Do not trust an audio identifier or permission supplied by the worker.
+                    perf = body.get("performance")
+                    approved = ()
+                    if isinstance(perf, dict) and perf.get("vocalises"):
+                        approved = VOCALISES.get(audio_digest(self.cache.music / name), ())
+                    lyrics, frames, status = validate_result(self._source_text(name), body, job["frameCount"], approved)
             elif action == "approve" and status == "review":
                 status = "active"
                 lyrics, frames = db.execute("SELECT lyrics,frames FROM jobs WHERE name=?", (name,)).fetchone()

@@ -72,6 +72,36 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(res.status_code, status)
             return res.get_data()
 
+    def test_reviewed_vocalise_is_bound_to_audio_and_never_becomes_a_lyric(self):
+        name = self.upload()
+        cue = [2250, 2750, "round"]
+        with patch.dict(calibration.VOCALISES, {sha256(self.read(name)).hexdigest(): [cue]}):
+            job = self.claim()
+            self.assertEqual(job["vocalises"], [cue])
+            frames = MOUTH[:54] + bytes([99]) * 12 + MOUTH[66:]
+            perf = {"rows": [], "breaths": [], "vocalises": [cue]}
+            result = self.submit(job, performance=perf, frames=b64encode(frames).decode())
+        route = "lyrics/" + name + "?v=" + result["version"]
+        self.assertEqual(self.read(route).decode(), PRECISE)
+        self.assertIn(b'"vocalises":[[2250,2750,"round"]]', self.read(route + "&performance=1"))
+        self.assertEqual(self.read("lipsync/" + name + "?v=" + result["version"]), frames)
+
+    def test_vocalises_cannot_reopen_an_arbitrary_gap(self):
+        cue = [2250, 2750, "round"]
+        frames = MOUTH[:54] + bytes([99]) * 12 + MOUTH[66:]
+        for approved, solo, breaths, envelope in [
+            ([], cue, [], frames),
+            ([cue], [2250, 2750, "oval"], [], frames),
+            ([cue], cue, [[2350, 2650]], frames),
+            ([cue], cue, [], MOUTH),
+            ([cue], cue, [], frames[:53] + bytes([99]) + frames[54:]),
+            ([[1900, 2750, "round"]], [1900, 2750, "round"], [], frames),
+        ]:
+            body = dict(lyrics=PRECISE, frames=b64encode(envelope).decode(),
+                        performance={"rows": [], "breaths": breaths, "vocalises": [solo]})
+            with self.subTest(approved=approved, solo=solo), self.assertRaises(ValueError):
+                calibration.validate_result(LRC.encode(), body, 96, approved)
+
     def test_voice_timeline_is_versioned_opt_in_and_not_inherited(self):
         name = self.upload()
         perf = {"rows": [[0, [[1100, 1600, "wide"]], [[1120, 1570]]]], "breaths": [[2400, 2580]]}
