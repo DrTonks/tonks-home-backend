@@ -76,13 +76,17 @@ def original_rows(source):
         if value:
             group[value] = None
         anchor = start
+    # Blank timestamps delimit explicit rests. Protect both edges even if
+    # the candidate omits a blank stamp or moves the following lyric earlier.
     starts = list(rows)
     result = []
     for i, stamp in enumerate(starts):
-        if rows[stamp]:
-            following = starts[i + 1] if i + 1 < len(starts) else None
-            rest = following if following is not None and not rows[following] else None
-            result.append((stamp, list(rows[stamp]), rest))
+        if not rows[stamp]:
+            continue
+        after_rest = i > 0 and not rows[starts[i - 1]]
+        following = starts[i + 1] if i + 1 < len(starts) else None
+        rest = following if following is not None and not rows[following] else None
+        result.append((stamp, list(rows[stamp]), after_rest, rest))
     return tags, result
 
 
@@ -180,28 +184,30 @@ def validate_result(raw, body, count):
     actual = [(a, b, words) for (a, words), b in zip(slots.items(), list(slots)[1:]) if words]
     if not actual or len(actual) != len(original) or slots[previous]:
         raise ValueError("missing lyrics or final end stamp")
+    # Current workers explicitly request immediate activation. Older clients
+    # omitting this field must not silently change their publication policy.
     review = body.get("review", True)
     if type(review) is not bool:
         raise ValueError("invalid review flag")
     # A job may not drive the mouth using background singers between cues.
     allowed = bytearray(count)
-    for (a, b, lines), (start, wanted, rest) in zip(actual, original):
+    for (a, b, lines), (start, wanted, after_rest, rest) in zip(actual, original):
         if lines != wanted:
             raise ValueError("lyrics or translations changed")
-        if abs(start - a) > 1000 or (rest is not None and b > rest):
-            review = True
+        if (after_rest and a < start) or (rest is not None and b > rest):
+            raise ValueError("calibration overlaps an explicit rest")
+        # The worker only refines nearby boundaries (up to 750 ms). Larger
+        # jumps can indicate a mismatched timeline, not a missing phoneme.
+        if abs(start - a) > 1000:
+            raise ValueError("excessive lyric start drift")
         first = (a * FPS + 999) // 1000
         stop = min(count, (b * FPS + 999) // 1000)
         if stop <= first:
             raise ValueError("cue shorter than a playable frame")
         allowed[first:stop] = frames[first:stop]
-        if not any(allowed[first:stop]):
-            review = True
     if not any(allowed) or allowed != frames:
         raise ValueError("empty voice or mouth movement during a rest")
     annotated = with_performance(result.encode("utf-8"), body.get("performance"), actual, count)
-    if body.get("performance") is not None and len(body["performance"]["rows"]) != len(actual):
-        review = True
     return annotated, frames, "review" if review else "active"
 
 

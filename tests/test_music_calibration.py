@@ -86,11 +86,13 @@ class CalibrationTests(unittest.TestCase):
         self.post("disable", filename=name, version=token)
         self.read(route + "&performance=1", 404)
 
-    def test_voice_gaps_force_review_and_never_silence_unscored_lines(self):
+    def test_partial_voice_score_activates_without_muting_unscored_lines(self):
         perf = {"rows": [[0, [[1100, 1600, "wide"]], [[1120, 1570]]]], "breaths": []}
         body = dict(lyrics=PRECISE, frames=b64encode(MOUTH).decode(), review=False, performance=perf)
-        text, _, status = calibration.validate_result(LRC.encode(), body, 96)
-        self.assertEqual(status, "review")
+        text, frames, status = calibration.validate_result(LRC.encode(), body, 96)
+        self.assertEqual(status, "active")
+        self.assertEqual(frames, MOUTH)
+        self.assertIn(b"[tonks-voice-v1:", text)
         self.assertEqual(calibration.source_timeline(text), PRECISE)
         for interval in [[1300, 1400], [3000, 3220]]:
             perf["breaths"] = [interval]
@@ -262,17 +264,40 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(self.submit(self.claim(), frames=b64encode(MOUTH[:-1]).decode())["status"], "active")
         self.assertEqual(self.read("lipsync/" + name), MOUTH[:-1] + b"\0")
 
-    def test_server_demands_review_for_silent_cue_or_large_start_drift(self):
+    def test_silent_cues_do_not_force_manual_approval(self):
         self.upload()
         job = self.claim()
         quiet = b64encode(MOUTH[:72] + bytes(24)).decode()
-        self.assertEqual(self.submit(job, frames=quiet)["status"], "review")
+        self.assertEqual(self.submit(job, frames=quiet)["status"], "active")
+
+    def test_legacy_omission_does_not_publish(self):
+        body = dict(lyrics=PRECISE, frames=b64encode(MOUTH).decode())
+        self.assertEqual(calibration.validate_result(LRC.encode(), body, 96)[2], "review")
+
+    def test_reject_large_drift_but_allow_nearby_joins(self):
         self.upload()
-        shifted = PRECISE.replace("[00:02.000]\n[00:03.000]", "[00:01.900]")
-        self.assertEqual(self.submit(self.claim(), lyrics=shifted)["status"], "review")
-        self.upload(lrc=PRECISE)
+        job = self.claim()
+        for stamp, expected in [("01.900", "bad request"), ("02.500", "active")]:
+            candidate = PRECISE.replace("[00:02.000]\n[00:03.000]", f"[00:{stamp}]")
+            result = self.submit(job, lyrics=candidate)
+            self.assertEqual(result.get("status") or result.get("code"), expected)
+
+    def test_cannot_erase_or_shorten_explicit_rests_from_either_side(self):
+        name = self.upload(lrc=PRECISE)
+        job = self.claim()
         dropped = PRECISE.replace("[00:02.000]\n", "")
-        self.assertEqual(self.submit(self.claim(), lyrics=dropped)["status"], "review")
+        filled = b64encode(MOUTH[:48] + bytes([60]) * 24 + MOUTH[72:]).decode()
+        for candidate, frames in [
+            (dropped, MOUTH),
+            (dropped, None),
+            (PRECISE.replace("02.000", "02.500"), MOUTH),
+            (PRECISE.replace("03.000", "02.200"), MOUTH),
+        ]:
+            with self.subTest(lyrics=candidate, silent=frames is not None):
+                result = self.submit(job, lyrics=candidate, frames=b64encode(frames).decode() if frames else filled)
+                self.assertEqual(result.get("code"), "bad request")
+        self.assertEqual(self.read("lipsync/" + name), BASE)
+        self.assertEqual(self.submit(job)["status"], "active")
 
     def test_legacy_timed_credits_filtered_only_for_calibration(self):
         name, credit_only = self.upload(), self.upload()
