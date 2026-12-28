@@ -2,6 +2,7 @@
 envelope remain the fallback; a sidecar publishes a complete replacement pair.
 """
 from base64 import b64decode
+from bisect import bisect_left
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -85,6 +86,67 @@ def original_rows(source):
     return tags, result
 
 
+VOICE_MARKER = b"[tonks-voice-v1:"
+FORMS = {"closed", "round", "oval", "open", "wide", "soft"}
+
+
+def plain_lyrics(text):
+    """Never inherit generated timings when replacing just the audio."""
+    return b"".join(line for line in text.splitlines(keepends=True) if not line.startswith(VOICE_MARKER))
+
+
+def with_performance(text, performance, actual, count):
+    """One bounded trailer travels atomically with the approved lyrics and envelope."""
+    if performance is None:
+        return text
+    if not isinstance(performance, dict) or set(performance) != {"rows", "breaths"}:
+        raise ValueError("invalid performance")
+
+    def check(spans, lo, hi, shapes=False):
+        if not isinstance(spans, list) or len(spans) > 4096:
+            raise ValueError("invalid spans")
+        for span in spans:
+            if (not isinstance(span, list) or len(span) != (3 if shapes else 2)
+                    or any(type(t) is not int for t in span[:2]) or not lo <= span[0] < span[1] <= hi
+                    or (shapes and (not isinstance(span[2], str) or span[2] not in FORMS))):
+                raise ValueError("invalid performance interval")
+            lo = span[1]
+
+    check(performance["breaths"], 0, (count * 1000 + FPS - 1) // FPS)
+    rows = performance["rows"]
+    if not isinstance(rows, list) or not 0 < len(rows) <= len(actual):
+        raise ValueError("invalid performance rows")
+    breaths = performance["breaths"]
+    starts = [a for a, _ in breaths]
+    covered = set()
+
+    def exclude_breath(a, b):
+        i = bisect_left(starts, b)
+        if i and breaths[i-1][1] > a:
+            raise ValueError("breath overlaps sung material")
+
+    last = -1
+    for item in rows:
+        if (not isinstance(item, list) or len(item) != 3 or type(item[0]) is not int
+                or not last < item[0] < len(actual) or not item[1]):
+            raise ValueError("invalid performance index")
+        last, phones, accents = item
+        start, end, _ = actual[last]
+        check(phones, start, end, True)
+        check(accents, start, end)
+        covered.add(last)
+        for a, b, *_ in phones + accents:
+            exclude_breath(a, b)
+    for i, (start, end, _) in enumerate(actual):
+        if i not in covered:
+            exclude_breath(start, end)
+    data = json.dumps(performance, separators=(",", ":")).encode("ascii")
+    result = text.rstrip(b"\n") + b"\n" + VOICE_MARKER + data + b"]\n"
+    if len(data) > 512 * 1024 or len(result) > MAX_LYRICS_BYTES:
+        raise ValueError("oversized performance")
+    return result
+
+
 def validate_result(raw, body, count):
     """Only time edits are permitted. Empty stamps delimit real rests."""
     text, encoded = body.get("lyrics"), body.get("frames")
@@ -137,7 +199,10 @@ def validate_result(raw, body, count):
             review = True
     if not any(allowed) or allowed != frames:
         raise ValueError("empty voice or mouth movement during a rest")
-    return result.encode("utf-8"), frames, "review" if review else "active"
+    annotated = with_performance(result.encode("utf-8"), body.get("performance"), actual, count)
+    if body.get("performance") is not None and len(body["performance"]["rows"]) != len(actual):
+        review = True
+    return annotated, frames, "review" if review else "active"
 
 
 def digest(*parts):
@@ -209,7 +274,7 @@ class Calibration:
             return None
         active = self.read(name, strict=True)
         if active:
-            return active[1]
+            return plain_lyrics(active[1])
         corrected = calibrated_lyrics(name, self.cache.music, self.cache, strict=True)
         return corrected if corrected is not None else path.read_bytes()
 

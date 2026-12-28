@@ -72,6 +72,41 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(res.status_code, status)
             return res.get_data()
 
+    def test_voice_timeline_is_versioned_opt_in_and_not_inherited(self):
+        name = self.upload()
+        perf = {"rows": [[0, [[1100, 1600, "wide"]], [[1120, 1570]]]], "breaths": [[2400, 2580]]}
+        review = self.submit(self.claim(), performance=perf, review=True)
+        self.assertEqual(self.read("lyrics/" + name).decode(), LRC)
+        token = self.post("approve", filename=name, version=review["version"])["version"]
+        route = "lyrics/" + name + "?v=" + token
+        self.assertEqual(self.read(route).decode(), PRECISE)
+        self.assertEqual(self.read("lyrics/" + name + "?performance=1").decode(), PRECISE)
+        self.assertIn(b"[tonks-voice-v1:", self.read(route + "&performance=1"))
+        self.assertEqual(self.media.calibration.current_lyrics(name).decode(), PRECISE)
+        self.post("disable", filename=name, version=token)
+        self.read(route + "&performance=1", 404)
+
+    def test_voice_gaps_force_review_and_never_silence_unscored_lines(self):
+        perf = {"rows": [[0, [[1100, 1600, "wide"]], [[1120, 1570]]]], "breaths": []}
+        body = dict(lyrics=PRECISE, frames=b64encode(MOUTH).decode(), review=False, performance=perf)
+        text, _, status = calibration.validate_result(LRC.encode(), body, 96)
+        self.assertEqual(status, "review")
+        self.assertEqual(calibration.source_timeline(text), PRECISE)
+        for interval in [[1300, 1400], [3000, 3220]]:
+            perf["breaths"] = [interval]
+            with self.assertRaises(ValueError):
+                calibration.validate_result(LRC.encode(), body, 96)
+
+    def test_voice_rejects_stale_positions_or_unexpected_payloads(self):
+        for value in [False, "open", "neutral", -1, 8, "closed"]:
+            row = [[1000, 2100 if value == "open" else 1500, value]]
+            if value == "closed":
+                row.append([1100, 1200, value])
+            with self.assertRaises(ValueError):
+                calibration.validate_result(LRC.encode(), dict(
+                    lyrics=PRECISE, frames=b64encode(MOUTH).decode(),
+                    performance={"rows": [[0, row, []]], "breaths": []}), 96)
+
     def test_replacement_fails_closed_when_precise_lyrics_cannot_be_verified(self):
         name = self.upload()
         self.assertEqual(self.submit(self.claim())["status"], "active")
@@ -94,6 +129,7 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(self.read("lipsync/" + name), MOUTH)
         new = replace()["filename"]
         self.assertEqual(self.read("lyrics/" + new).decode(), PRECISE)
+        self.assertEqual(self.claim()["filename"], new)
 
     def test_worker_activation_disable_and_private_job_fields(self):
         name = self.upload()

@@ -10,7 +10,7 @@ import subprocess
 import sleepy_app.common.responses as u
 from flask import Response, redirect, request, send_from_directory
 from sleepy_app.media.lipsync import LipSync
-from sleepy_app.media.calibration import Calibration, Conflict, MAX_BODY
+from sleepy_app.media.calibration import Calibration, Conflict, MAX_BODY, plain_lyrics
 from sleepy_app.media.recording_cues import calibrated_lyrics
 from sleepy_app.media.lyrics import MAX_LYRICS_BYTES, normalize_lyrics
 from werkzeug.utils import secure_filename
@@ -155,6 +155,8 @@ class MediaService:
             return Response(status=404, headers={'Cache-Control': 'no-store'})
         calibrated = active[1] if active else calibrated_lyrics(safe_name, self.runtime.MUSIC_DIR, self.lipsync)
         if calibrated is not None:
+            if not version or request.args.get('performance') != '1':
+                calibrated = plain_lyrics(calibrated)
             response = Response(calibrated, mimetype='text/plain')
             response.cache_control.no_cache = True
             response.add_etag()

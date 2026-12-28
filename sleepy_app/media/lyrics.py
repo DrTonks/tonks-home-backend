@@ -33,6 +33,8 @@ def _filter_lrc(source: str) -> str:
     output = []
     has_lyrics = False
     for line in source.split("\n"):
+        if line.strip().startswith("[tonks-voice-v1:"):
+            continue  # Generated for a different recording. Never inherit on upload.
         text, count = _LRC_TIME.subn("", line)
         text = text.strip()
         if re.match(r"\[[0-9]+:", text):
