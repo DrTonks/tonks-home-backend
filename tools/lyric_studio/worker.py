@@ -120,6 +120,36 @@ def decode(source, seconds, ffmpeg):
     return dest
 
 
+def include_vocalises(analysis, approved):
+    """Select reviewed lead intervals for both the listening desk and the upload."""
+    from sleepy_app.media.calibration import FORMS, FPS
+
+    perf = analysis.get("performance") or {"rows": [], "breaths": []}
+    rows = analysis["rows"]
+    selected = []
+    for a, b, shape in approved:
+        if (type(a) is not int or type(b) is not int or not 0 <= a < b <= analysis["duration"]
+                or shape not in FORMS or shape == "closed"):
+            raise WorkerError("无词演唱标注无效")
+        gap = next((i for i, (left, right) in enumerate(zip(rows, rows[1:]))
+                    if left["end"] <= a and b <= right["start"]), None)
+        if gap is None or any(x < b and y > a for x, y in perf["breaths"]):
+            continue
+        start, stop = (a * FPS + 999) // 1000, (b * FPS + 999) // 1000
+        data = analysis["mouth"][start:stop]
+        if len(data) == stop - start and any(data):
+            selected.append([a, b, shape])
+            # Replace a detected candidate with its reviewed boundaries.
+            extra = analysis["extra"]
+            extra[:] = [r for r in extra if r["end"] <= a or r["start"] >= b]
+            extra.append(dict(after=gap, start=a, end=b, enabled=True))
+    if not selected:
+        return False
+    analysis["extra"].sort(key=lambda r: r["start"])
+    analysis["performance"] = dict(perf, vocalises=selected)
+    return True
+
+
 def process(client, job, opts, folder):
     import soundfile as sf
     import clocks
@@ -160,6 +190,13 @@ def process(client, job, opts, folder):
     subprocess.run(args, env=env, timeout=remaining, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     analysis = json.loads((out / "analysis.json").read_text(encoding="utf-8"))
+    approved = job.get("vocalises", [])
+    if approved and include_vocalises(analysis, approved):
+        from calibrate import render, save_tracks
+
+        save_tracks(analysis, out)
+        if opts.review_all:
+            render(analysis, out, mix.stem, mix, out / "lead.wav")
     frames = (out / "preview.bin").read_bytes()
     lrc = (out / "preview.lrc").read_text(encoding="utf-8")
     if (abs(len(frames) - count) > 1 or not any(frames) or len(lrc.encode()) > MAX_LYRICS
@@ -170,11 +207,12 @@ def process(client, job, opts, folder):
     warnings = sum(bool(r["flags"]) for r in analysis["rows"])
     if warnings or analysis["extra"]:
         print("校准提示：标记行数", warnings, "额外发声区间", len(analysis["extra"]), flush=True)
+    perf = analysis.get("performance", {})
     payload = dict(lyrics=lrc, frames=b64encode(frames).decode("ascii"), review=opts.review_all)
-    if analysis.get("performance", {}).get("rows"):
-        payload["performance"] = analysis["performance"]
+    if perf.get("rows") or perf.get("vocalises"):
+        payload["performance"] = perf
     # Catch a malformed export locally so the lease can be marked failed.
-    validate_result(lyrics.read_bytes(), payload, count)
+    validate_result(lyrics.read_bytes(), payload, count, approved)
     return payload
 
 

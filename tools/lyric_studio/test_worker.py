@@ -86,6 +86,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
+class VocaliseTests(unittest.TestCase):
+    def test_unmask_just_the_reviewed_lead_and_respect_new_timing(self):
+        from calibrate import save_tracks
+
+        data = dict(duration=4000, rows=[dict(start=1000, end=2000, lines=["one"]),
+                                       dict(start=3000, end=4000, lines=["two"])],
+                    extra=[dict(after=0, start=2200, end=2800, enabled=False)], mouth=[80] * 96)
+        cue = [2250, 2750, "round"]
+        self.assertFalse(worker.include_vocalises(data, []))
+        data["performance"] = {"rows": [], "breaths": [[2200, 2300]]}
+        self.assertFalse(worker.include_vocalises(data, [cue]))
+        data["performance"]["breaths"] = []
+        data["rows"][0]["end"] = 2500
+        self.assertFalse(worker.include_vocalises(data, [cue]))
+        data["rows"][0]["end"] = 2000
+        self.assertTrue(worker.include_vocalises(data, [cue]))
+        self.assertEqual(data["performance"]["vocalises"], [cue])
+        self.assertEqual(data["extra"], [dict(after=0, start=2250, end=2750, enabled=True)])
+        with tempfile.TemporaryDirectory() as root:
+            save_tracks(data, Path(root))
+            audio = (Path(root) / "preview.bin").read_bytes()
+            self.assertEqual(audio[48:72], bytes(6) + bytes([80]) * 12 + bytes(6))
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

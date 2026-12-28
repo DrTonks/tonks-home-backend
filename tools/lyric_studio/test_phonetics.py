@@ -10,6 +10,53 @@ import phonetics as ph
 
 
 class PhoneticsTests(unittest.TestCase):
+    @staticmethod
+    def ending(tail="OW", gap=42, evidence=.13):
+        # A held vowel after an -ing ending, then a pause and a separate note.
+        words = [("thinking", ["TH", "IH", "NG", "K", "IH", "NG"]),
+                 ("bad", ["B", "AE", "D"])]
+        names = [ph.SIL, "TH", "IH", "NG", "K", "B", "AE", "D", "EH", "OW", "N"]
+        ids = {p: i for i, p in enumerate(names)}
+        level = np.ones(265 + gap)
+        scores = np.zeros((len(level), len(ids)))
+        for a, b, p in [(0, 12, "TH"), (12, 30, "IH"), (30, 40, "NG"),
+                        (40, 49, "K"), (49, 60, "IH"), (60, 68, "N")]:
+            scores[a:b, ids[p]] = 1
+        level[63:70] = .1
+        scores[68:200, ids[ph.SIL]] = .80
+        scores[68:200, ids["EH"]] = .16
+        scores[68:75, ids["AE"]] = evidence
+        scores[68:75, ids[ph.SIL]] -= evidence
+        scores[200:200+gap, ids[ph.SIL]] = 1
+        level[200:200+gap] = 0
+        scores[200+gap:, ids[tail]] = 1
+        return scores, ids, words, "en", level, 1., level
+
+    def test_recovers_a_held_final_vowel_before_a_detached_note(self):
+        args = self.ending()
+        self.assertGreaterEqual(list(ph.path(*args))[-2][2], 200)
+        spans = ph.align_line(*args)
+        seal, vowel = spans[-3:-1]
+        self.assertEqual((seal[1], vowel[1]), ("B", "AE"))
+        self.assertLessEqual(seal[2], 65)
+        self.assertGreaterEqual(seal[3] - seal[2], 5)
+        self.assertEqual(seal[3], vowel[2])
+        self.assertLessEqual(vowel[2], 72)
+        self.assertGreaterEqual(vowel[3], 190)
+        self.assertLessEqual(spans[-1][3], 200)
+
+    def test_preserves_a_supported_ending_short_gaps_and_ambiguous_vowels(self):
+        for case in (dict(tail="AE"), dict(gap=18), dict(evidence=.01)):
+            with self.subTest(**case):
+                args = self.ending(**case)
+                self.assertEqual(ph.align_line(*args), list(ph.path(*args)))
+
+    def test_weak_bilabial_cannot_interrupt_an_unbroken_note(self):
+        args = self.ending()
+        level = args[4]
+        level[63:70] = 1
+        self.assertEqual(ph.align_line(*args), list(ph.path(*args)))
+
     def test_speech_silence_does_not_truncate_a_sustained_sung_vowel(self):
         ids = {ph.SIL: 0, "M": 1, "UW": 2, "N": 3}
         scores = np.zeros((230, 4))

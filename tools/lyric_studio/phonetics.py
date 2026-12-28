@@ -128,7 +128,7 @@ def features(audio):
     return np.concatenate(groups).T
 
 
-def path(probs, ids, words, lang, rms, ref, periodic):
+def path(probs, ids, words, lang, rms, ref, periodic, *, hold_onset=False):
     """Monotone Viterbi. Require consonants, let nuclei sustain and skip optional rests."""
     states = [(SIL, -1)]
     for j, (_, phones) in enumerate(words):
@@ -178,6 +178,10 @@ def path(probs, ids, words, lang, rms, ref, periodic):
     if n >= 5*count:
         repeat[vowels] = 6
         repeat[~silent & ~vowels] = 3
+        # A weak bilabial at a recovered onset needs a visible seal at 24 Hz.
+        if hold_onset and words[-1][1][0] in ("B", "M", "P"):
+            onset = count - 1 - len(words[-1][1])
+            repeat[onset] = 5
         if repeat.sum() > n:
             repeat = np.where(silent, 1, 2)
     state = np.repeat(np.arange(count), repeat)
@@ -203,6 +207,49 @@ def path(probs, ids, words, lang, rms, ref, periodic):
         p, j = states[labels[a]]
         if j >= 0:
             yield j, p, int(a), int(b), float(np.max(probs[a:b, ids[p]]))
+
+
+def hits(phones):
+    return sum(score >= .08 for *_, score in phones)
+
+
+def align_line(probs, ids, words, lang, rms, ref, periodic):
+    """Retry a weak English ending before a pause, keeping the subtitle clock."""
+    phones = list(path(probs, ids, words, lang, rms, ref, periodic))
+    if lang != "en" or not phones or len(words) < 2:
+        return phones
+    last = len(words) - 1
+    tail = [p for p in phones if p[0] == last]
+    if not tail or hits(tail):
+        return phones
+
+    # A detached echo or an ad-lib can pull the last word past a rest,
+    # stretching the preceding vowel across the actual sung syllable.
+    if not any(j == last - 1 and b - a >= 45 and shape(p, lang) not in ("neutral", "closed")
+               for j, p, a, b, _ in phones):
+        return phones
+    onset = tail[0][2]
+    quiet = rms < .12 * ref
+    gaps = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
+    stop = next((a for a, b in reversed(gaps)
+                 if b - a >= 24 and a < onset <= b + 10), None)
+    if not stop:
+        return phones
+    retry = list(path(probs[:stop], ids, words, lang, rms[:stop], ref,
+                      periodic[:stop], hold_onset=True))
+
+    if hits(retry) <= hits(phones):
+        return phones
+    ending = [p for p in retry if p[0] == last]
+    _, first, a, b, score = ending[0]
+    # Don't force a lip closure into an uninterrupted vowel without
+    # evidence of either the consonant or a dip in the lead signal.
+    if shape(first, lang) == "closed" and score < .08 and not quiet[a:b].any():
+        return phones
+    sustained = any(score >= .08 and b - a >= 24 and
+                    phone != "W" and shape(phone, lang) not in ("neutral", "closed")
+                    for _, phone, a, b, score in ending)
+    return retry if sustained else phones
 
 
 def breaths(acoustic, occupied, ref):
@@ -259,9 +306,6 @@ def refine_joins(rows, scripts, ids, probs, acoustic, ref):
 
     def align(a, b, units):
         return list(path(probs[a:b], ids, units, "zh", acoustic[0, a:b], ref, acoustic[2, a:b]))
-
-    def hits(phones):
-        return sum(score >= .08 for *_, score in phones)
 
     for i in range(len(rows)-1):
         left, right = rows[i:i+2]
@@ -326,7 +370,7 @@ def analyze_phones(data, lead, root):
             if unknown:
                 row["unknown"] = unknown
                 continue
-            phones = list(path(probs[a:b], ids, units, lang, rms[a:b], ref, acoustic[2, a:b]))
+            phones = align_line(probs[a:b], ids, units, lang, rms[a:b], ref, acoustic[2, a:b])
             if not phones:
                 continue
             words = []
@@ -337,7 +381,7 @@ def analyze_phones(data, lead, root):
                     words.append(dict(text=units[j][0], start=frm, phones=[]))
                 words[j]["end"] = to
                 words[j]["phones"].append([frm, to, phone, shape(phone, lang), round(support, 3)])
-            ratio = sum(score >= .08 for *_, score in phones) / len(phones)
+            ratio = hits(phones) / len(phones)
             row["support"] = round(ratio, 3)
             row["words"] = words
             accents(words, acoustic, ref)

@@ -4,7 +4,7 @@ const data = JSON.parse($('data').textContent)
 const { duration, rows: original, extra: detached } = data
 const timeline = () => original.map(({ start, end }) => ({ start, end, ok: false }))
 let rows = timeline(),
-  extra = detached.map(() => false),
+  extra = detached.map((part) => part.enabled === true),
   filter = 'all'
 let i = Math.max(
     0,
