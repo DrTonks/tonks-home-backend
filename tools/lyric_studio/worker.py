@@ -298,7 +298,7 @@ def main(argv=None):
     p.add_argument("--api", required=True, help="https://站点/api 或 http://127.0.0.1:端口")
     p.add_argument("--work", required=True, type=Path, help="外部私有目录")
     p.add_argument("--isolate", required=True, type=Path, help="可信本地 isolate.py")
-    p.add_argument("--phones", type=Path, help="启用中英文逐音素对齐")
+    p.add_argument("--phones", type=Path, help="启用中英和可选日语、粤语逐音素对齐")
     p.add_argument("--model", type=Path, help="可选，本地 Whisper 目录")
     p.add_argument("--language", choices=("en", "ja", "zh"))
     p.add_argument("--ffmpeg", type=Path, help="可选，解码 M4A/AAC 的本地 FFmpeg")

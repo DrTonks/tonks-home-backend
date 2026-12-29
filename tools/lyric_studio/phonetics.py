@@ -15,6 +15,7 @@ import soundfile as sf
 # All internal clocks are 10 ms. Use plain ms in the studio and API.
 SIL = "[SIL]"
 LATIN = re.compile(r"[a-z]+(?:'[a-z]+)*")
+KANA = re.compile(r"[ぁ-ゖァ-ヺ]")
 HAN = re.compile(r"[\u3400-\u9fff]")
 EXTRA = {"tryna": "T R AY N AH", "gonna": "G AH N AH", "wanna": "W AA N AH",
          "ooh": "UW", "ah": "AA", "oh": "OW", "woah": "W OW", "yeah": "Y AE"}
@@ -32,13 +33,24 @@ def dictionary(path):
     return lex
 
 
-def pronunciation(text, lex):
+def pronunciation(text, lex, *, japanese=False, kanji=False, cantonese=False):
     text = unicodedata.normalize("NFKC", text).lower().replace("’", "'")
-    if re.search(r"[ぁ-ヿ가-힣\d]", text) or len(text) > 240:
+    if len(text) > 240 or re.search(r"[가-힣\d]", text):
+        return None, []
+    if KANA.search(text) or (kanji and HAN.search(text)):
+        if not japanese or any(c.isalpha() and not (KANA.fullmatch(c) or HAN.fullmatch(c) or c in "ー々")
+                               for c in text):
+            return None, []
+        from japanese_phones import reading
+        return "ja", reading(text)
+    if re.search(r"[ぁ-ヿ]", text):
         return None, []
     if any(c.isalpha() and not (HAN.fullmatch(c) or "a" <= c <= "z") for c in text):
         return None, []
     if HAN.search(text) and not LATIN.search(text):
+        if cantonese:
+            from cantonese_phones import reading
+            return "yue", reading(text)
         from pypinyin import Style, lazy_pinyin
         chars = "".join(HAN.findall(text))
         first = lazy_pinyin(chars, style=Style.INITIALS, strict=True)
@@ -58,10 +70,36 @@ def pronunciation(text, lex):
     return None, []
 
 
+# (medial, sustained vowel, release). Nasals soften the opening without
+# a lip seal. Include the contracted finals used by the Mandarin model.
+_FINALS = {
+    "ai": (None, "open", "wide"), "ei": (None, "soft", "wide"),
+    "ao": (None, "open", "round"), "ou": (None, "oval", "round"),
+    "ia": ("wide", "open", None), "ie": ("wide", "soft", None),
+    "iao": ("wide", "open", "round"), "iou": ("wide", "oval", "round"),
+    "ua": ("round", "open", None), "uo": ("round", "oval", None),
+    "uai": ("round", "open", "wide"), "ui": ("round", "soft", "wide"),
+    "ve": ("round", "soft", None), "an": (None, "open", "soft"),
+    "ian": ("wide", "soft", None), "uan": ("round", "open", "soft"),
+    "van": ("round", "soft", None), "iang": ("wide", "open", None),
+    "uang": ("round", "open", None), "iong": ("wide", "oval", None),
+}
+
+
 def shape(phone, lang):
+    if lang == "yue":
+        from cantonese_phones import shape as cantonese_shape
+        return cantonese_shape(phone)
     if phone.lower() in ("m", "p", "b"):
         return "closed"
+    if lang == "ja":
+        if phone == "N":
+            return "soft"
+        return {"a": "open", "i": "wide", "u": "oval", "e": "soft", "o": "round"}.get(
+            phone[-1:], "neutral")
     if lang == "zh":
+        if phone in _FINALS:
+            return _FINALS[phone][1]
         if phone.startswith(("ua", "uo", "ou", "o")):
             return "oval"
         if phone.startswith(("u", "v", "iong")):
@@ -74,7 +112,7 @@ def shape(phone, lang):
             return "soft"
     else:
         for form, group in (("round", ("UW", "UH", "W")), ("oval", ("AO", "OW", "OY")),
-                            ("wide", ("IY", "IH", "EY")), ("soft", ("EH", "ER")),
+                            ("wide", ("IY",)), ("soft", ("EH", "ER", "IH", "EY")),
                             ("open", ("AA", "AE", "AY", "AW", "AH"))):
             if phone in group:
                 return form
@@ -82,6 +120,13 @@ def shape(phone, lang):
 
 
 def classify(audio, root, lang):
+    if lang == "yue":
+        from cantonese_phones import classify as cantonese_scores
+        return cantonese_scores(audio, root)
+    if lang == "ja":
+        from japanese_phones import classify as japanese_scores
+        return japanese_scores(audio, root / "ja.npz")
+
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 3
@@ -139,9 +184,15 @@ def path(probs, ids, words, lang, rms, ref, periodic, *, hold_onset=False):
         return
     cols = [ids[p] for p, _ in states]
     silent = np.array([p == SIL for p, _ in states])
-    vowels = np.array([shape(p, lang) not in ("neutral", "closed") for p, _ in states])
+    if lang == "yue":
+        from cantonese_phones import nucleus
+    else:
+        def nucleus(p):
+            return shape(p, lang) not in ("neutral", "closed")
+
+    vowels = np.array([nucleus(p) for p, _ in states])
     # A small alternative-vowel likelihood reduces stretched consonants on held notes.
-    vcols = [v for p, v in ids.items() if shape(p, lang) not in ("neutral", "closed")]
+    vcols = [v for p, v in ids.items() if nucleus(p)]
     values = probs[:, cols] + .001
     values[:, vowels] += .035 * probs[:, vcols].sum(1, keepdims=True)
     values[:, silent] += np.clip(1 - rms[:, None] / (ref * .048), 0, 1) * .8
@@ -293,7 +344,14 @@ def reliable(words, lang, ratio, peak):
     # or a whole sustained vowel assigned to a final consonant.
     if ratio < .36 or peak < .07:
         return False
-    if lang == "zh" and ratio <= .5 and sum(w["end"] - w["start"] < 100 for w in words)*3 >= len(words):
+    # A spread or rounded onset can be mistaken for a held note by the
+    # approximate Cantonese classifier. Avoid crowding two syllables into a
+    # fraction of one beat in otherwise sustained phrases.
+    if lang == "yue" and len(words) >= 3:
+        lengths = [w["end"] - w["start"] for w in words]
+        if sum(lengths) / len(words) > 350 and any(max(a, b) < 100 for a, b in zip(lengths, lengths[1:])):
+            return False
+    if lang in ("zh", "yue") and ratio <= .5 and sum(w["end"] - w["start"] < 100 for w in words)*3 >= len(words):
         return False
     return not any(b - a > 700 and (form in {"neutral", "closed"} or p == "W")
                    for w in words for a, b, p, form, _ in w["phones"])
@@ -329,26 +387,81 @@ def refine_joins(rows, scripts, ids, probs, acoustic, ref):
                     row["flags"].append("复核连句")
 
 
-def emphasis_spans(words):
+def emphasis_spans(words, lang=None):
+    glides = {"W"}
+    if lang == "yue":
+        from cantonese_phones import GLIDES
+        glides = GLIDES
     # Emphasis belongs to the vowel attack, not to the entire held word.
     spans = []
     for w in words:
         if w.get("accent"):
             for a, b, phone, form, _ in w["phones"]:
-                if phone != "W" and form not in ("neutral", "closed") and b-a >= 60:
+                if phone not in glides and form not in ("neutral", "closed") and b-a >= 60:
                     spans.append([a, min(b, a+340)])
                     break
     return spans
 
 
-def analyze_phones(data, lead, root):
+# Only the phone boundary is measured. Keep the nucleus through the note,
+# then ease toward the second vowel without extending into the next phone.
+_OFFGLIDES = {"EY": "wide", "AY": "wide", "OY": "wide", "OW": "round", "AW": "round"}
+
+
+def mouth_cues(words, lang):
+    cues = []
+    for word in words:
+        for start, stop, phone, form, _ in word["phones"]:
+            if form == "neutral":
+                continue
+            glide = _OFFGLIDES.get(phone) if lang == "en" else None
+            medial = None
+            if lang == "yue":
+                from cantonese_phones import transition
+                medial, form, glide = transition(phone)
+            elif lang == "zh" and phone in _FINALS:
+                medial, form, glide = _FINALS[phone]
+            elif lang == "ja" and phone.startswith(("w", "y")):
+                medial = "round" if phone[0] == "w" else "wide"
+            # Keep at least 45% of the phone for its vowel. On a fast
+            # syllable the attack/release vanishes before it could settle.
+            duration = stop - start
+            attack = min(110, duration // 4)
+            tail = min(180, duration * 3 // 10)
+            if medial and medial != form and attack >= 75:
+                cues.append([start, start + attack, medial])
+                start += attack
+            if glide and tail >= 100:
+                cues.append([start, stop - tail, form])
+                cues.append([stop - tail, stop, glide])
+            else:
+                cues.append([start, stop, form])
+    return cues
+
+
+def analyze_phones(data, lead, root, *, fixed_lines=False, cantonese=False):
     # Dependencies and models are installed separately from the website.
     lab = root.parents[2]
     deps = lab / "cache/lyric-phones"
     sys.path[:0] = [str(lab / "cache/lyric-ort"), str(deps)]
     lex = dictionary(deps / "cmudict/data/cmudict.dict")
     rows = data["rows"]
-    scripts = [pronunciation(row["lines"][0], lex) for row in rows]
+    # Never align the translation on bilingual tracks. Pure kanji lines
+    # follow Japanese only when kana dominate the original lyric lines.
+    texts = [unicodedata.normalize("NFKC", row["lines"][0]) for row in rows]
+    count = sum(bool(KANA.search(text)) for text in texts)
+    japanese = bool(count and (root / "ja.npz").is_file())
+    if japanese:
+        folder = lab / "cache/lyric-ja"
+        sys.path[:0] = [str(folder / "aligner"), str(folder)]
+    # A Han-only lyric cannot reliably distinguish Cantonese from Mandarin.
+    # Use a recording-specific LRC hint, not a title or a singer whitelist.
+    cantonese = cantonese or any(tag.lower() == "[language:yue]" for tag in data.get("tags", ()))
+    if cantonese:
+        sys.path.insert(0, str(lab / "cache/lyric-yue"))
+    scripts = [pronunciation(text, lex, japanese=japanese, cantonese=cantonese,
+                             kanji=not cantonese and count * 2 > len(texts))
+               for text in texts]
     audio, rate = sf.read(lead, dtype="float32", always_2d=True)
     audio = resample_poly(audio.mean(axis=1), 16000, rate)
     acoustic = features(audio)
@@ -356,11 +469,11 @@ def analyze_phones(data, lead, root):
     ref = max(float(np.percentile(rms, 95)), 1e-6)
     occupied = np.zeros(len(rms), dtype=bool)
     tracks = []
-    for lang in ("en", "zh"):
+    for lang in ("en", "zh", "ja", "yue"):
         if not any(language == lang and units for language, units in scripts):
             continue
         ids, probs = classify(audio, root, lang)
-        if lang == 'zh':
+        if lang == 'zh' and not fixed_lines:
             refine_joins(rows, scripts, ids, probs, acoustic, ref)
         for line, (row, (language, units)) in enumerate(zip(rows, scripts)):
             if language != lang or not units:
@@ -384,16 +497,15 @@ def analyze_phones(data, lead, root):
             ratio = hits(phones) / len(phones)
             row["support"] = round(ratio, 3)
             row["words"] = words
+            if lang == "yue":
+                from cantonese_phones import limit_glides
+                limit_glides(words)
             accents(words, acoustic, ref)
             if not reliable(words, lang, ratio, max(rms[a:b]) / ref):
                 continue
-            cues = []
-            for w in words:
-                for start, stop, p, form, _ in w["phones"]:
-                    if form != "neutral":
-                        cues.append([start, stop, form])
+            cues = mouth_cues(words, lang)
             if cues:
-                tracks.append([line, cues, emphasis_spans(words)])
+                tracks.append([line, cues, emphasis_spans(words, lang)])
         del probs
     kept = {line for line, _, _ in tracks}
     candidates = breaths(acoustic, occupied, ref)

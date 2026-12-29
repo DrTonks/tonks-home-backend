@@ -135,11 +135,14 @@ def main():
     src.add_argument("--isolate", type=Path, help="可信本地 isolate.py 路径，需要两套已安装的权重")
     p.add_argument("--model", type=Path)
     p.add_argument("--language", choices=("en", "ja", "zh"))
-    p.add_argument("--phones", type=Path, help="本地 Charsiu 模型目录，自动识别中英文")
+    p.add_argument("--phones", type=Path, help="本地音素模型目录，支持中英和可选日语")
+    p.add_argument("--cantonese", action="store_true", help="按粤语读汉字，仅用于本地指定的录音")
     p.add_argument("--title")
     p.add_argument("--focus", type=float, default=0, help="打开时定位到第几秒")
     p.add_argument("--out", type=Path, required=True, help="新的私有目录")
     args = p.parse_args()
+    if args.cantonese and not args.phones:
+        p.error("--cantonese 需要 --phones")
     if bool(args.model) != bool(args.language):
         p.error("--model 和 --language 需要一起使用")
     out = args.out.resolve()
@@ -152,7 +155,7 @@ def main():
     data = analyze(args.mix, lead, args.lyrics, args.guide, args.model, args.language)
     if args.phones:
         from phonetics import analyze_phones
-        analyze_phones(data, lead, args.phones)
+        analyze_phones(data, lead, args.phones, cantonese=args.cantonese)
     save_tracks(data, out)
     render(data, out, args.title or args.mix.stem, args.mix, lead, args.focus)
     print(

@@ -10,6 +10,59 @@ import phonetics as ph
 
 
 class PhoneticsTests(unittest.TestCase):
+    def test_yue_routing_reads_recording_hint_and_keeps_english(self):
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        from clocks import metadata
+        with TemporaryDirectory() as root:
+            source = Path(root) / "source.lrc"
+            source.write_text("[language:yue]\n[00:01]单车\n", encoding="utf8")
+            self.assertEqual(metadata(source), ["[language:yue]"])
+        with patch("cantonese_phones.reading", return_value=[("车", ["c", "e"])]) as read:
+            self.assertEqual(ph.pronunciation("车", {}, cantonese=True)[0], "yue")
+            self.assertEqual(ph.pronunciation("my", {"my": ["M", "AY"]}, cantonese=True)[0], "en")
+            self.assertEqual(ph.pronunciation("车 my", {}, cantonese=True), (None, []))
+            read.assert_called_once_with("车")
+
+    def test_held_diphthongs_keep_the_phone_boundary_and_a_short_offglide(self):
+        for phone, start_form, end_form in [
+            ("EY", "soft", "wide"), ("AY", "open", "wide"), ("OY", "oval", "wide"),
+            ("AW", "open", "round"), ("OW", "oval", "round"),
+        ]:
+            with self.subTest(phone=phone):
+                original = [500, 2570, phone, ph.shape(phone, "en"), .9]
+                words = [{"phones": [original.copy()], "accent": True}]
+                self.assertEqual(ph.mouth_cues(words, "en"),
+                                 [[500, 2390, start_form], [2390, 2570, end_form]])
+                self.assertEqual(words[0]["phones"], [original])
+                self.assertEqual(ph.emphasis_spans(words), [[500, 840]])
+
+    def test_short_vowels_and_consonants_do_not_gain_extra_frames(self):
+        names = ["B", "IH", "T", "IY", "W", "EY", "AY"]
+        times = [0, 50, 160, 180, 600, 680, 1010, 1410]
+        words = [{"phones": [[a, b, p, ph.shape(p, "en"), .8]
+                             for a, b, p in zip(times, times[1:], names)]}]
+        self.assertEqual(ph.mouth_cues(words, "en"), [
+            [0, 50, "closed"], [50, 160, "soft"], [180, 600, "wide"],
+            [600, 680, "round"], [680, 1010, "soft"],
+            [1010, 1290, "open"], [1290, 1410, "wide"]])
+
+    def test_mandarin_finals_leave_room_for_the_nucleus(self):
+        def cues(phone, t):
+            return ph.mouth_cues([{"phones": [[0, t, phone, ph.shape(phone, "zh"), .9]]}], "zh")
+        for phone, forms in {"ai": ["open", "wide"], "ao": ["open", "round"],
+                             "ui": ["round", "soft", "wide"], "iao": ["wide", "open", "round"],
+                             "uan": ["round", "open", "soft"], "ei": ["soft", "wide"],
+                             "iou": ["wide", "oval", "round"]}.items():
+            spans = cues(phone, 2200)
+            self.assertEqual([s[2] for s in spans], forms)
+            self.assertEqual(spans[-1][:2], [2020, 2200])
+            self.assertEqual(spans[0][0], 0)
+            self.assertEqual([s[1] for s in spans[:-1]], [s[0] for s in spans[1:]])
+        self.assertEqual(cues("iao", 280), [[0, 280, "open"]])
+        self.assertEqual(cues("a", 2300), [[0, 2300, "open"]])
+        self.assertEqual(cues("b", 50), [[0, 50, "closed"]])
+
     @staticmethod
     def ending(tail="OW", gap=42, evidence=.13):
         # A held vowel after an -ing ending, then a pause and a separate note.
@@ -93,6 +146,35 @@ class PhoneticsTests(unittest.TestCase):
         ph.accents(words, features, 1.)
         self.assertEqual([w["accent"] for w in words], [False, True, False])
 
+    def test_japanese_readings_only_when_enabled_and_never_align_a_translation(self):
+        from unittest.mock import patch
+        import japanese_phones as ja
+        self.assertEqual(ja.phones(["ky", "o", "o", "w", "a", "pau", "ch", "o", "cl", "t", "o"]),
+                         ["k", "yo", "o", "wa", "ch", "o", "cl", "t", "o"])
+        self.assertEqual(ja.phones(["s", "U", "N", "ry", "u", "I"]), ["s", "u", "N", "r", "yu", "i"])
+        self.assertEqual(ja.phones(["w"]), [])
+        with patch.object(ja, "reading", return_value=[("今日", ["k", "yo", "o"])]) as reading:
+            self.assertEqual(ph.pronunciation("今日は", {}, japanese=True)[0], "ja")
+            self.assertEqual(ph.pronunciation("今日", {}, japanese=True, kanji=True)[0], "ja")
+            self.assertEqual(ph.pronunciation("今日", {}, kanji=True), (None, []))
+            self.assertEqual(ph.pronunciation("今日のlove", {}, japanese=True), (None, []))
+            self.assertEqual(ph.pronunciation("hello", {}, japanese=True, kanji=True)[0], "en")
+            self.assertEqual(ph.pronunciation("ｷﾐﾉｺｴ", {}, japanese=True)[0], "ja")
+            reading.assert_called_with("キミノコエ")
+            self.assertEqual(reading.call_count, 3)
+
+    def test_japanese_glides_nasals_and_held_vowels(self):
+        words = [{"phones": [[0, 400, "yo", "round", .9], [400, 1400, "o", "round", .8],
+                              [1400, 1480, "m", "closed", .8], [1480, 2230, "i", "wide", .9]]}]
+        self.assertEqual(ph.mouth_cues(words, "ja"),
+                         [[0, 100, "wide"], [100, 400, "round"], [400, 1400, "round"],
+                          [1400, 1480, "closed"], [1480, 2230, "wide"]])
+        self.assertEqual(ph.shape("wa", "ja"), "open")
+        self.assertEqual(ph.shape("N", "ja"), "soft")
+        self.assertEqual(ph.shape("m", "ja"), "closed")
+        self.assertEqual(ph.shape("n", "ja"), "neutral")
+        self.assertEqual(ph.shape("cl", "ja"), "neutral")
+
     def test_unavailable_languages_are_not_relabelled(self):
         for line in ("静かな夜", "我 love 你", "a спасибо", "123"):
             self.assertEqual(ph.pronunciation(line, {}), (None, []))
@@ -100,7 +182,7 @@ class PhoneticsTests(unittest.TestCase):
                          ("en", [("i'm", ["AY", "M"])]))
         self.assertEqual(ph.shape("M", "en"), "closed")
         self.assertEqual(ph.shape("UW", "en"), "round")
-        self.assertEqual(ph.shape("uan", "zh"), "oval")
+        self.assertEqual(ph.shape("uan", "zh"), "open")
 
     def test_suspicious_alignment_cannot_drive_a_precise_take(self):
         def word(ms, phone="L", form="neutral"):

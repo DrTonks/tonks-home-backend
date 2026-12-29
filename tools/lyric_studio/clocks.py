@@ -15,7 +15,7 @@ TIME = re.compile(r"\[(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?\]")
 def metadata(path):
     if path.suffix.lower() != ".lrc":
         return []
-    allowed = re.compile(r"\[(?:(?:ar|ti|al):[^\[\]\r\n]+|tonks-ai:[01])\]", re.I)
+    allowed = re.compile(r"\[(?:(?:ar|ti|al):[^\[\]\r\n]+|tonks-ai:[01]|language:yue)\]", re.I)
     return [
         line.strip()
         for line in decode_lyrics(path.read_bytes()).splitlines()

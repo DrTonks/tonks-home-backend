@@ -29,7 +29,20 @@ if (!$Basic -and (Test-Path -LiteralPath $Phones -PathType Container)) {
     $Required += @( (Join-Path $Lab 'cache\lyric-phones\cmudict\data\cmudict.dict'),
                     (Join-Path $Lab 'cache\lyric-phones\pypinyin\__init__.py'),
                     (Join-Path $Lab 'cache\lyric-ort\onnxruntime\__init__.py') )
-    Write-Output 'Phonetic alignment: English / Mandarin (offline)'
+    $Yue = Join-Path $Lab 'cache\lyric-yue\ToJyutping'
+    if (Test-Path -LiteralPath $Yue -PathType Container) {
+        $Required += @((Join-Path $Yue '__init__.py'), (Join-Path $Yue 'trie.txt'))
+        Write-Output 'Cantonese enabled for LRC with [language:yue]'
+    }
+    if (Test-Path -LiteralPath (Join-Path $Phones 'ja.npz') -PathType Leaf) {
+        $Ja = Join-Path $Lab 'cache\lyric-ja'
+        $Required += @( (Join-Path $Ja 'aligner\hinase_toki\song\_align.py'),
+                        (Join-Path $Ja 'pyopenjtalk\__init__.py'),
+                        (Join-Path $Ja 'sudachipy\__init__.py') )
+        Write-Output 'Phonetic alignment: English / Mandarin / Japanese (offline)'
+    } else {
+        Write-Output 'Phonetic alignment: English / Mandarin (offline)'
+    }
 } else {
     Write-Output 'Basic alignment only'
 }
