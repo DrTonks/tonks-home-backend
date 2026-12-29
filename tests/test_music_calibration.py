@@ -72,6 +72,16 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(res.status_code, status)
             return res.get_data()
 
+    def test_yue_hint_round_trips_and_cannot_change_during_alignment(self):
+        tag = "[language:yue]\n"
+        name = self.upload(tag + LRC)
+        job = self.claim()
+        self.assertEqual(job["filename"], name)
+        self.assertFalse(self.submit(job)["success"])
+        precise = PRECISE.replace("[ar:", tag + "[ar:")
+        self.assertEqual(self.submit(job, lyrics=precise)["status"], "active")
+        self.assertEqual(self.read("lyrics/" + name).decode(), precise)
+
     def test_reviewed_vocalise_is_bound_to_audio_and_never_becomes_a_lyric(self):
         name = self.upload()
         cue = [2250, 2750, "round"]
@@ -249,6 +259,71 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(current[legacy]["status"], "available")
         self.assertEqual(self.post("enqueue", filename=legacy, version=current[legacy]["version"])["status"], "pending")
         self.assertEqual(self.claim()["filename"], legacy)
+
+    def test_imported_legacy_and_multi_singer_tracks_are_never_worker_jobs(self):
+        engine = self.media.calibration
+        names = ["mp3_e3fcbef8", "ECLIPSE_4a41e344.mp3", "pair.mp3", "artists.mp3"]
+        songs = []
+        for name in names:
+            (self.cache.music / name).write_bytes(b"audio")
+            raw = LRC.replace("艺人", "甲,乙") if name == "artists.mp3" else LRC
+            (self.cache.music / (name + ".lrc")).write_text(raw, encoding="utf-8")
+            songs.append(dict(filename=name, artist="甲,乙" if name == "pair.mp3" else "artist",
+                              _calibrationSource=engine.manual_source(name)))
+        self.cache.data_file.write_text(json.dumps({"music_files": songs}), encoding="utf-8")
+        self.assertIsNone(self.claim())  # Even a stale auto-enqueue marker grants no lease.
+        self.assertEqual(self.post("list")["jobs"], [])
+        bases = self.cache.versions()
+        with sqlite3.connect(engine.db) as db:
+            for name in names:
+                source = engine.manual_source(name)
+                self.assertIsNotNone(source)
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,NULL,NULL,?,?)",
+                           (name, source, bases[name], "a"*32, "pending", PRECISE.encode(), MOUTH))
+        db.close()
+        self.assertIsNone(self.claim())  # A leftover pending row must not bypass eligibility.
+        with sqlite3.connect(engine.db) as db:
+            db.execute("UPDATE jobs SET status='active'")
+        db.close()
+        self.assertEqual({j["filename"] for j in self.post("list")["jobs"]}, set(names))
+        self.assertEqual(engine.versions(self.cache.metadata()), dict.fromkeys(names, "a"*32))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.read(f"lipsync/{name}?v=" + "a"*32), MOUTH)
+                self.assertEqual(self.read(f"lyrics/{name}?v=" + "a"*32), PRECISE.encode())
+                self.assertIsNone(engine.read(name, "other-base"))
+                self.assertEqual(self.post("disable", filename=name, version="b"*32)["code"], "conflict")
+                disabled = self.post("disable", filename=name, version="a"*32)
+                self.assertEqual(disabled["status"], "disabled")
+                for action in ("retry", "enqueue"):
+                    self.assertEqual(self.post(action, filename=name, version=disabled["version"])["code"],
+                                     "conflict")
+                self.assertEqual(self.read("lipsync/" + name), BASE)
+                self.read(f"lyrics/{name}?v=" + "a"*32, 404)
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.post("list")["jobs"], [])
+
+    def test_manual_source_does_not_admit_arbitrary_paths_or_embedded_duets(self):
+        engine = self.media.calibration
+        for invalid in ("mp3_abcd", "mp3_zzzzzzzz", "../mp3_e3fcbef8", "mp3_12345678.tmp", None):
+            with patch.object(calibration, "fingerprint", return_value="fake") as probe:
+                self.assertIsNone(engine.manual_source(invalid))
+                probe.assert_not_called()
+        name = "mp3_12345678"
+        (self.cache.music / name).write_bytes(b"audio")
+        path = self.cache.music / (name + ".lrc")
+        path.write_bytes(LRC.encode())
+        self.assertIsNone(engine.source(name))
+        source = engine.manual_source(name)
+        self.assertIsNotNone(source)
+        with patch.object(calibration, "_lyric_policy", side_effect=AssertionError("reparsed lyrics")):
+            self.assertEqual(engine.manual_source(name), source)
+        path.write_bytes(("[tonks-duet-v1:e30=]\n" + LRC).encode())
+        self.assertIsNone(engine.manual_source(name))
+        path.write_bytes(("[offset:12]\n" + LRC).encode())
+        self.assertIsNone(engine.manual_source(name))
+        path.write_bytes(PRECISE.encode())
+        self.assertNotEqual(engine.manual_source(name), source)
 
     def test_replacement_or_deletion_invalidates_pair_and_claim(self):
         name = self.upload()

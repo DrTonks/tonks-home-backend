@@ -4,6 +4,7 @@ envelope remain the fallback; a sidecar publishes a complete replacement pair.
 from base64 import b64decode
 from bisect import bisect_left
 from contextlib import closing, contextmanager
+from functools import lru_cache
 from hashlib import sha256
 import json
 import logging
@@ -20,9 +21,10 @@ LOG = logging.getLogger(__name__)
 LEASE_SECONDS = 3600
 MAX_BODY = MAX_LYRICS_BYTES * 3 + 128 * 1024
 NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,245}\.(?:mp3|wav|ogg|flac|m4a|aac)", re.I | re.ASCII)
+LEGACY_NAME = re.compile(r"mp3_[0-9a-f]{8}", re.ASCII)
 TIME = re.compile(r"\[([0-9]{1,4}):([0-5]?[0-9])(?:[.:]([0-9]{1,3}))?\]")
 EXACT = re.compile(r"\[([0-9]{2}):([0-5][0-9])\.([0-9]{3})\](.*)")
-TAG = re.compile(r"\[(?:(?:ar|ti|al):[^\[\]\r\n]+|tonks-ai:[01])\]", re.I)
+TAG = re.compile(r"\[(?:(?:ar|ti|al):[^\[\]\r\n]+|tonks-ai:[01]|language:yue)\]", re.I)
 MULTIPLE = re.compile(r"[,，、/&＆;；×]|\s+(?:feat\.?|featuring|ft\.?|x|and)\s+", re.I)
 
 
@@ -35,16 +37,29 @@ def source_timeline(raw):
     return normalize_lyrics("source.lrc", raw).decode("utf-8")
 
 
-def eligible(song, raw):
-    if not raw or MULTIPLE.search(song.get("artist") or ""):
-        return False
+def _lyric_policy(raw):
+    """Return (may serve an imported result, may submit to the solo worker)."""
     try:
         source = source_timeline(raw)
     except ValueError:
-        return False
-    return (TIME.search(source) is not None and "[tonks-duet-" not in source.lower()
-            and not re.search(r"\[offset:\s*[+-]?0*[1-9]", source, re.I)
-            and not any(MULTIPLE.search(a) for a in re.findall(r"\[ar:([^\]\n]*)\]", source, re.I)))
+        return False, False
+    if (not TIME.search(source) or "[tonks-duet-" in source.lower()
+            or re.search(r"\[offset:\s*[+-]?0*[1-9]", source, re.I)):
+        return False, False
+    artists = re.findall(r"\[ar:([^\]\n]*)\]", source, re.I)
+    return True, not any(MULTIPLE.search(a) for a in artists)
+
+
+@lru_cache(maxsize=256)
+def _file_policy(path, signature):
+    # Only cache the two flags, keyed by the same file identity used for
+    # invalidation. Do not reread every active LRC on each public list.
+    with path.open("rb") as stream:
+        return _lyric_policy(stream.read(MAX_LYRICS_BYTES + 1))
+
+
+def eligible(song, raw):
+    return bool(raw and not MULTIPLE.search(song.get("artist") or "") and _lyric_policy(raw)[1])
 
 
 def millis(tag):
@@ -250,12 +265,32 @@ class Calibration:
         self.cache = cache
         self.db = cache.db.with_name("calibration.sqlite3")
 
-    def source(self, name):
-        if not isinstance(name, str) or not NAME.fullmatch(name) or name in RECORDINGS:
-            return None
+    def _sources(self, name, *, strict=False):
+        """The digest binds a sidecar to one recording. Queue permission is separate."""
+        if not isinstance(name, str) or not (NAME.fullmatch(name) or LEGACY_NAME.fullmatch(name)):
+            return None, False
         audio = fingerprint(self.cache.music / name)
-        lyrics = fingerprint(self.cache.music / (name + ".lrc"))
-        return digest(name, audio, lyrics) if audio and lyrics else None
+        path = self.cache.music / (name + ".lrc")
+        lyrics = fingerprint(path)
+        if not audio or not lyrics:
+            return None, False
+        try:
+            readable, solo = _file_policy(path, lyrics)
+        except OSError:
+            if strict:
+                raise
+            return None, False
+        if not readable:
+            return None, False
+        return digest(name, audio, lyrics), solo and name not in RECORDINGS and not LEGACY_NAME.fullmatch(name)
+
+    def manual_source(self, name, *, strict=False):
+        """For an offline import only. Never authorizes a queue operation."""
+        return self._sources(name, strict=strict)[0]
+
+    def source(self, name):
+        source, allowed = self._sources(name)
+        return source if allowed else None
 
     def mark_upload(self, song, raw):
         if eligible(song, raw):
@@ -281,13 +316,13 @@ class Calibration:
 
     def versions(self, metadata):
         return {name: version for name, source, base, version in self._active()
-                if name in metadata and base == metadata[name][0] and source == self.source(name)}
+                if name in metadata and base == metadata[name][0] and source == self.manual_source(name)}
 
     def read(self, name, base=None, *, strict=False):
         if not name:
             return None
         for _, source, expected, version, text, frames in self._active(name, strict=strict):
-            if source != self.source(name):
+            if source != self.manual_source(name, strict=strict):
                 continue
             if base == expected or (base is None and self.cache.matches_version(name, expected, strict=strict)):
                 return version, text, frames
@@ -334,7 +369,7 @@ class Calibration:
             name = song.get("filename", "")
             if action not in ("list", "claim") and name != requested:
                 continue
-            source = self.source(name)
+            source, allowed = self._sources(name)
             if not source:
                 continue
             base, duration = current.get(name, ("", 0))
@@ -351,11 +386,10 @@ class Calibration:
                     status = "pending"
             if action == "claim" and status != "pending":
                 continue
-            if not row and status in ("waiting", "available"):
-                try:
-                    if not eligible(song, self._source_text(name)):
-                        continue
-                except OSError:
+            # A matching active import can be seen and disabled. Never let a
+            # stale marker, existing job or disabled import bypass solo limits.
+            if not allowed or MULTIPLE.search(song.get("artist") or ""):
+                if status != "active" or action not in ("list", "disable"):
                     continue
             job = dict(filename=name, title=song.get("title") or "", artist=song.get("artist") or "",
                        status=status, version=version, frameCount=round(duration * FPS))
@@ -423,7 +457,8 @@ class Calibration:
                 status = "disabled"
             else:
                 raise Conflict("action not allowed for current calibration status")
-            if (source != self.source(name) or not self.cache.matches_version(name, base)
+            current = self.manual_source(name) if action == "disable" else self.source(name)
+            if (source != current or not self.cache.matches_version(name, base)
                     or name not in self.cache.names()):
                 raise Conflict("source changed")
             db.execute("""INSERT OR REPLACE INTO jobs
