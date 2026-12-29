@@ -25,3 +25,11 @@ class ClientEntrypointTests(unittest.TestCase):
         text=(ROOT/'start_server.bat').read_text(encoding='utf-8')
         for path in ['local.env.bat','upload_agent_stats.py','report_app.py']:self.assertIn(path,text)
         for name in ['SLEEPY_PYTHON','SLEEPY_SERVER_URL','SLEEPY_ADMIN_SECRET','SLEEPY_STATUS_SECRET']:self.assertIn(name,text)
+
+    def test_foreground_status_does_not_wait_for_stats_or_expose_admin_secret(self):
+        text=(ROOT/'start_server.bat').read_text(encoding='utf-8')
+        upload, = [line for line in text.splitlines() if 'upload_agent_stats.py' in line]
+        self.assertTrue(upload.strip().startswith('start "" /b /belownormal '))
+        self.assertNotIn('--secret', upload)
+        self.assertNotIn('SLEEPY_ADMIN_SECRET', upload)
+        self.assertIn('"%SLEEPY_PYTHON%" report_app.py', text)

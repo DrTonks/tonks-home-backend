@@ -139,9 +139,9 @@ python -m unittest discover -s tests -v
 
 ## Windows 本地上报助手
 
-`start_server.bat` 会顺序执行两件事：
+`start_server.bat` 同时启动以下两项任务。建议在 Windows 的 `shell:startup` 里只保留指向仓库中该文件的快捷方式，避免旧副本沿用串行启动。
 
-1. `upload_agent_stats.py`：扫描本机 Claude Code 和 Codex 会话，上传合并后的活动量。
+1. `upload_agent_stats.py` 在后台以较低优先级统计一次本机 Claude Code 和 Codex 活动量。首次建立索引，以后仅重新解析变动的会话及其相关文件。详见[活动采集和补传](docs/AGENT_ACTIVITY.md)。
 2. `report_app.py` 每 5 秒检查当前会话的空闲时长和前台应用。应用或锁屏状态变化时上报，保持同一应用时每 120 秒续报。连续 10 分钟无输入时上报一次“关机中”，恢复操作后重新上报，即使应用未变。看视频、阅读时若全程无输入也会按空闲处理。
 
 空闲时长在本机用 Windows GetLastInputInfo 计算，不上传按键、鼠标坐标或空闲时长。读取失败时停止续报，由服务端超时兜底。修改时间阈值请查看 `clients/status_heartbeat.py`，心跳周期须小于服务端 600 秒超时。更新客户端后需重新启动本机上报脚本，云端部署不会更新已有进程。
@@ -165,14 +165,14 @@ Copy-Item local.env.bat.example local.env.bat
 - `SLEEPY_PYTHON`：本机 Python 的绝对路径。
 - `SLEEPY_SERVER_URL`：部署后的服务根 URL，不要以 `/` 结尾。
 - `SLEEPY_STATUS_SECRET`：与服务器 `.env` 中的同名配置保持一致。
-- `SLEEPY_ADMIN_SECRET`：与服务器 `.env` 中的同名配置保持一致。
+- `SLEEPY_ADMIN_SECRET` 与服务器 `.env` 中的同名配置保持一致。未配置时只运行前台应用上报。
 
 `local.env.bat` 已被 Git 忽略。不要把真实地址、密钥或令牌写回脚本、示例文件或文档。
 
-若单独使用活动统计脚本：
+若单独使用活动统计脚本，先在当前环境设置上述服务器地址与管理员密钥。
 
 ```powershell
-python upload_agent_stats.py --server https://status.example.com --secret YOUR_ADMIN_SECRET
+python upload_agent_stats.py --dry-run
 ```
 
 可用 `--dry-run` 验证扫描结果而不发出网络请求。

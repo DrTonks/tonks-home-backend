@@ -2,11 +2,11 @@
 # coding: utf-8
 """
 上传 Claude Code / Codex 使用统计到 Sleepy 服务器。
-每次运行时会先从JSONL会话文件重新计算统计数据，更新stats-cache.json，再上传。
+启动时按变动的会话重算每日统计，保留跨文件去重，更新 stats-cache.json 后上传。
 
 用法:
     python upload_agent_stats.py
-    python upload_agent_stats.py --server http://your-server:9010 --secret YOUR_ADMIN_SECRET
+    python upload_agent_stats.py --rebuild-index  # 忽略索引，从完整日志重算
     python upload_agent_stats.py --no-compute   # 跳过重新计算，直接上传已有缓存
     python upload_agent_stats.py --dry-run      # 仅显示即将上传的数据
 
@@ -21,7 +21,10 @@ import urllib.request
 import urllib.error
 import argparse
 import hashlib
-from datetime import datetime, timedelta, timezone
+import re
+import tempfile
+import time
+from datetime import date, datetime, timedelta, timezone
 from collections import Counter, defaultdict
 
 
@@ -59,19 +62,33 @@ def load_stats_cache(cache_path=None):
 
 def save_stats_cache(cache, cache_path=None):
     path = cache_path or get_stats_cache_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(cache, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(mode='w', dir=folder, encoding='utf-8', delete=False)
+    try:
+        with tmp as f:
+            json.dump(cache, f, indent=2, ensure_ascii=False)
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 # === JSONL 会话文件解析 ===
 
 TRANSCRIPT_TYPES = {'user', 'assistant', 'attachment', 'system'}
 
+def _valid_day(value):
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
 def is_transcript_message(entry):
-    return entry.get('type') in TRANSCRIPT_TYPES
+    return isinstance(entry.get('type'), str) and entry['type'] in TRANSCRIPT_TYPES
 
 
 def find_session_files():
@@ -124,10 +141,10 @@ def process_session_file(filepath, is_subagent, parent_session_id):
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
 
-                if not is_transcript_message(entry):
+                if not isinstance(entry, dict) or not is_transcript_message(entry):
                     continue
 
                 # 主会话文件：排除子 agent 的旁链消息
@@ -135,9 +152,11 @@ def process_session_file(filepath, is_subagent, parent_session_id):
                     continue
 
                 ts = entry.get('timestamp', '')
-                if not ts:
+                if not isinstance(ts, str) or not ts:
                     continue
                 date_key = ts[:10]  # YYYY-MM-DD
+                if not _valid_day(date_key):
+                    continue
 
                 msg_type = entry.get('type', '')
 
@@ -147,7 +166,8 @@ def process_session_file(filepath, is_subagent, parent_session_id):
 
                 # toolCallCount: 主会话 + 子 agent 的 assistant 消息
                 if msg_type == 'assistant':
-                    content = entry.get('message', {}).get('content', [])
+                    message = entry.get('message')
+                    content = message.get('content', []) if isinstance(message, dict) else []
                     if isinstance(content, list):
                         for block in content:
                             if isinstance(block, dict) and block.get('type') == 'tool_use':
@@ -156,8 +176,9 @@ def process_session_file(filepath, is_subagent, parent_session_id):
                 # 标记该 parentSessionId 在当天有活动
                 daily[date_key]['sids'].add(parent_session_id)
 
-    except Exception as e:
-        print(f'  警告: 处理文件失败 {filepath}: {e}')
+    except OSError as e:
+        print(f'  警告: 处理文件失败 {filepath}: {type(e).__name__}')
+        return None
 
     return daily
 
@@ -215,90 +236,100 @@ def _codex_message(payload):
     return role, _fingerprint(text if text else content)
 
 
-def process_codex_session_files(filepaths):
-    """Count old event_msg and new response_item formats without double counting.
+# Canonical Codex rollouts keep the type fields first. Skip only known
+# non-counting records before decoding their (sometimes multi-MB) bodies.
+# Other field orders, whitespace or unknown formats use the normal parser.
+_SKIP_LOG = re.compile(
+    rb'^\{"timestamp":"[^"\\]+",(?:"ordinal":\d+,)?"type":'
+    rb'(?:"(?:compacted|turn_context)"|"(?:event_msg|response_item)","payload":\{"type":'
+    rb'"(?:reasoning|function_call_output|custom_tool_call_output|token_count)")'
+)
 
-    Rollout segments share session_meta.id. Deduplicate records across active,
-    archived and resumed copies, then reconcile the two message representations.
-    Match mirrored messages by session, role, content and nearby timestamps.
-    The time window prevents repeated prompts later in a resumed session from
-    disappearing when the log format changes.
-    """
+
+def _codex_records(filepath):
+    session_id = os.path.splitext(os.path.basename(filepath))[0]
+    background_review = False
+    occurrences = Counter()
+    try:
+        with open(filepath, 'rb', buffering=256 * 1024) as f:
+            for line in f:
+                if _SKIP_LOG.match(line):
+                    continue
+                try:
+                    entry = json.loads(line.decode('utf-8', errors='replace'))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                payload = entry.get('payload')
+                if not isinstance(payload, dict):
+                    continue
+                entry_type = entry.get('type')
+                if entry_type == 'session_meta':
+                    if isinstance(payload.get('id'), str) and payload['id']:
+                        session_id = payload['id']
+                    source = payload.get('source')
+                    subagent = source.get('subagent') if isinstance(source, dict) else None
+                    background_review = (
+                        payload.get('thread_source') == 'guardian_review'
+                        or isinstance(subagent, dict) and subagent.get('other') == 'guardian'
+                    )
+                    continue
+                if background_review:
+                    continue
+                timestamp = entry.get('timestamp')
+                if not isinstance(timestamp, str):
+                    continue
+                try:
+                    parsed_time = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                except ValueError:
+                    continue
+                if parsed_time.tzinfo is None:
+                    parsed_time = parsed_time.replace(tzinfo=timezone.utc)
+                date_key = parsed_time.astimezone(timezone.utc).strftime('%Y-%m-%d')
+                kind = payload.get('type')
+                message = None
+                tool = entry_type == 'response_item' and kind in ('custom_tool_call', 'function_call')
+                if entry_type == 'event_msg' and kind in ('user_message', 'agent_message'):
+                    role = 'user' if kind == 'user_message' else 'assistant'
+                    content = payload.get('message')
+                    if isinstance(content, str):
+                        message = role, _fingerprint(content.strip())
+                elif entry_type == 'response_item' and kind == 'message':
+                    message = _codex_message(payload)
+                if not tool and message is None:
+                    continue
+
+                record_id = payload.get('call_id') if tool else payload.get('id')
+                if isinstance(record_id, str) and record_id:
+                    record_key = (session_id, 'tool' if tool else entry_type, record_id)
+                else:
+                    # Multiplicity preserves repeated identical records within one
+                    # file, while avoiding counting a copied file a second time.
+                    digest = _fingerprint(entry)
+                    key = session_id, digest
+                    occurrences[key] += 1
+                    record_key = (session_id, digest, occurrences[key])
+                yield (session_id, record_key, date_key, parsed_time.timestamp(), entry_type, message)
+    except OSError as e:
+        print(f'  Warning: unable to process Codex session {filepath}: {e}')
+        raise
+
+
+def _count_codex(records):
+    """Deduplicate copied records before reconciling mirrored message formats."""
     daily = defaultdict(lambda: {'msg': 0, 'tool': 0, 'sids': set()})
     seen = set()
     messages = defaultdict(lambda: {'event_msg': [], 'response_item': []})
-    for filepath in filepaths:
-        session_id = os.path.splitext(os.path.basename(filepath))[0]
-        background_review = False
-        occurrences = Counter()
-        try:
-            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    try:
-                        entry = json.loads(line)
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-                    payload = entry.get('payload')
-                    if not isinstance(payload, dict):
-                        continue
-                    entry_type = entry.get('type')
-                    if entry_type == 'session_meta':
-                        if isinstance(payload.get('id'), str) and payload['id']:
-                            session_id = payload['id']
-                        source = payload.get('source')
-                        subagent = source.get('subagent') if isinstance(source, dict) else None
-                        background_review = (
-                            payload.get('thread_source') == 'guardian_review'
-                            or isinstance(subagent, dict) and subagent.get('other') == 'guardian'
-                        )
-                        continue
-                    if background_review:
-                        continue
-                    timestamp = entry.get('timestamp')
-                    if not isinstance(timestamp, str):
-                        continue
-                    try:
-                        parsed_time = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                    except ValueError:
-                        continue
-                    if parsed_time.tzinfo is None:
-                        parsed_time = parsed_time.replace(tzinfo=timezone.utc)
-                    date_key = parsed_time.astimezone(timezone.utc).strftime('%Y-%m-%d')
-                    kind = payload.get('type')
-                    message = None
-                    tool = entry_type == 'response_item' and kind in ('custom_tool_call', 'function_call')
-                    if entry_type == 'event_msg' and kind in ('user_message', 'agent_message'):
-                        role = 'user' if kind == 'user_message' else 'assistant'
-                        content = payload.get('message')
-                        if isinstance(content, str):
-                            message = role, _fingerprint(content.strip())
-                    elif entry_type == 'response_item' and kind == 'message':
-                        message = _codex_message(payload)
-                    if not tool and message is None:
-                        continue
-
-                    record_id = payload.get('call_id') if tool else payload.get('id')
-                    if isinstance(record_id, str) and record_id:
-                        record_key = (session_id, 'tool' if tool else entry_type, record_id)
-                    else:
-                        # Multiplicity preserves repeated identical records within one
-                        # file, while avoiding counting a copied file a second time.
-                        digest = _fingerprint(entry)
-                        occurrences[digest] += 1
-                        record_key = (session_id, digest, occurrences[digest])
-                    if record_key in seen:
-                        continue
-                    seen.add(record_key)
-                    stats = daily[date_key]
-                    stats['sids'].add(session_id)
-                    if tool:
-                        stats['tool'] += 1
-                    else:
-                        messages[(session_id, *message)][entry_type].append((parsed_time.timestamp(), date_key))
-        except OSError as e:
-            print(f'  Warning: unable to process Codex session {filepath}: {e}')
+    for session_id, record_key, date_key, timestamp, entry_type, message in records:
+        if record_key in seen:
+            continue
+        seen.add(record_key)
+        daily[date_key]['sids'].add(session_id)
+        if message is None:
+            daily[date_key]['tool'] += 1
+        else:
+            messages[(session_id, *message)][entry_type].append((timestamp, date_key))
     for sources in messages.values():
         legacy = sorted(sources['event_msg'])
         responses = sorted(sources['response_item'])
@@ -321,6 +352,130 @@ def process_codex_session_files(filepaths):
     return daily
 
 
+def process_codex_session_files(filepaths):
+    """Count active, archived and resumed copies together without an index."""
+    def records():
+        for path in filepaths:
+            try:
+                yield from _codex_records(path)
+            except OSError:
+                continue
+    return _count_codex(records())
+
+
+# Bump when filtering or counting rules change. The index contains only opaque
+# file/session keys and daily totals. Never persist the message fingerprints.
+_INDEX_VERSION = 2
+
+
+def _key(value):
+    return _fingerprint(value).hex()
+
+
+def _file_key(path, *, codex=False):
+    try:
+        stat = os.stat(path)
+    except OSError as e:
+        print(f'  跳过不可读的会话 ({type(e).__name__})')
+        return None
+    # Archiving/restoring normally moves the rollout to another directory
+    # on the same volume. Keep the basename (fallback session ID), but not
+    # the directory when a stable filesystem ID is available.
+    if codex and stat.st_ino:
+        return _key((os.path.basename(path), stat.st_dev, stat.st_ino,
+                     getattr(stat, 'st_birthtime_ns', None), stat.st_size, stat.st_mtime_ns))
+    return _key((os.path.normcase(os.path.abspath(path)), stat.st_ino, stat.st_size, stat.st_mtime_ns))
+
+
+def _index_path(cache_path):
+    if cache_path:
+        return os.fspath(cache_path) + '.sleepy-index'
+    # Both the compatibility launcher and a standalone copy use a local file.
+    folder = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(folder) == 'clients':
+        folder = os.path.dirname(folder)
+    return os.path.join(folder, '.agent-activity-index.json')
+
+
+def _load_index(path):
+    try:
+        data = load_stats_cache(path)
+        if (isinstance(data, dict) and data.get('version') == _INDEX_VERSION
+                and isinstance(data.get('index'), dict) and data.get('digest') == _key(data['index'])):
+            return data['index']
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _totals(daily):
+    return {day: [v['msg'], v['tool']] for day, v in daily.items()}
+
+
+def _merge_counts(daily, sid, totals):
+    for day, (messages, tools) in totals.items():
+        daily[day]['msg'] += messages
+        daily[day]['tool'] += tools
+        daily[day]['sids'].add(sid)
+
+
+def _indexed_codex(paths, previous, current, aggregate):
+    """Index file -> sessions, then reuse totals only for identical sets of files.
+
+    A rollout can contain multiple session_meta records, or duplicate part of
+    another rollout. Discover IDs from records, never from the filename/date.
+    Newly overlapping files must be deduplicated together on changes.
+    """
+    files = current['files'] = {}
+    sessions = current['sessions'] = {}
+    loaded = {}
+    groups = defaultdict(list)
+    failed = set()
+
+    def read(key, path):
+        if key not in loaded:
+            grouped = defaultdict(list)
+            ids = {}
+            try:
+                for record in _codex_records(path):
+                    sid = record[0]
+                    if sid not in ids:
+                        ids[sid] = _key(sid)
+                    grouped[ids[sid]].append(record)
+            except OSError:
+                # A rollover or lock must not cache an incomplete file as empty.
+                grouped.clear()
+                failed.add(key)
+            loaded[key] = grouped
+        return loaded[key]
+
+    for path in paths:
+        key = _file_key(path, codex=True)
+        if key is None:
+            continue
+        ids = previous.get('files', {}).get(key)
+        if ids is None:
+            ids = sorted(read(key, path))
+        files[key] = ids
+        for sid in ids:
+            groups[sid].append((key, path))
+
+    for sid, sources in groups.items():
+        # A move can change the discovery order of archived and active
+        # copies without changing group membership or any of the records.
+        group_id = _key((sid, sorted(key for key, _ in sources)))
+        counts = previous.get('sessions', {}).get(group_id)
+        if counts is None:
+            records = (record for key, path in sources for record in read(key, path)[sid])
+            counts = _totals(_count_codex(records))
+        if not any(key in failed for key, _ in sources):
+            sessions[group_id] = counts
+        _merge_counts(aggregate, 'codex:' + sid, counts)
+    print(f'  Codex 复用 {len(files) - len(loaded)} 个文件，解析 {len(loaded)} 个文件')
+    for key in failed:
+        del files[key]
+
+
 def process_codex_session_file(filepath):
     """Compatibility helper for callers parsing one rollout."""
     return process_codex_session_files([filepath])
@@ -328,7 +483,7 @@ def process_codex_session_file(filepath):
 
 # === 统计计算 ===
 
-def compute_daily_activity():
+def compute_daily_activity(previous=None, current=None):
     """从所有 JSONL 会话文件重新计算 dailyActivity。
     返回与 stats-cache.json 兼容的 dailyActivity 列表。
     """
@@ -341,18 +496,26 @@ def compute_daily_activity():
 
     aggregated = defaultdict(lambda: {'msg': 0, 'tool': 0, 'sids': set()})
 
+    if previous is None:
+        previous = {}
+    if current is None:
+        current = {}
+    claude = current['claude'] = {}
     for filepath, is_subagent, parent_sid in claude_files:
-        daily = process_session_file(filepath, is_subagent, parent_sid)
-        for date_key, stats in daily.items():
-            aggregated[date_key]['msg'] += stats['msg']
-            aggregated[date_key]['tool'] += stats['tool']
-            aggregated[date_key]['sids'].update(stats['sids'])
+        key = _file_key(filepath)
+        if key is None:
+            continue
+        key = _key((key, is_subagent, parent_sid))
+        counts = previous.get('claude', {}).get(key)
+        if counts is None:
+            daily = process_session_file(filepath, is_subagent, parent_sid)
+            if daily is None:
+                continue
+            counts = _totals(daily)
+        claude[key] = counts
+        _merge_counts(aggregated, parent_sid, counts)
 
-    for date_key, stats in process_codex_session_files(codex_files).items():
-        aggregated[date_key]['msg'] += stats['msg']
-        aggregated[date_key]['tool'] += stats['tool']
-        # Prefix prevents equal IDs from the two applications collapsing.
-        aggregated[date_key]['sids'].update(f'codex:{sid}' for sid in stats['sids'])
+    _indexed_codex(codex_files, previous, current, aggregated)
 
     result = []
     for date_key in sorted(aggregated.keys()):
@@ -367,13 +530,20 @@ def compute_daily_activity():
     return result
 
 
-def update_stats_cache(cache_path=None, *, write=True):
+def update_stats_cache(cache_path=None, *, write=True, index_path=None, rebuild=False):
     """重新计算统计并更新 stats-cache.json。
     返回更新后的 dailyActivity 列表。
     """
-    print('[1/3] 从会话文件计算统计数据...')
-
-    new_activities = compute_daily_activity()
+    print('[1/3] 按变动会话计算统计数据...')
+    started = time.perf_counter()
+    cache_file = os.fspath(cache_path or get_stats_cache_path())
+    index_path = index_path or _index_path(cache_path)
+    if os.path.normcase(os.path.realpath(index_path)) == os.path.normcase(os.path.realpath(cache_file)):
+        raise ValueError('统计缓存和扫描索引不能使用同一文件')
+    previous = {} if rebuild else _load_index(index_path)
+    current = {}
+    new_activities = compute_daily_activity(previous, current)
+    print(f'  本机统计耗时 {time.perf_counter() - started:.2f} 秒')
     if not new_activities:
         print('  未找到任何活动数据')
         return []
@@ -420,6 +590,12 @@ def update_stats_cache(cache_path=None, *, write=True):
 
     if write:
         save_stats_cache(cache, cache_path)
+        if current != previous or rebuild:
+            try:
+                save_stats_cache({'version': _INDEX_VERSION, 'index': current,
+                                  'digest': _key(current)}, index_path)
+            except OSError as e:
+                print(f'  无法保存扫描索引，下次重新计算 ({type(e).__name__})')
         print(f'  缓存已更新: {len(merged_activities)} 条记录')
 
     return merged_activities
@@ -438,9 +614,19 @@ def get_machine_id():
 def upload_stats(server_url, secret, machine_id, activities):
     """上传 dailyActivity 到服务器（携带 machineId）"""
     url = f"{server_url.rstrip('/')}/agent-activity"
+    # The shared Claude cache may contain unrelated fields. Only these
+    # counters belong in the upload, even on --no-compute.
+    fields = ('messageCount', 'sessionCount', 'toolCallCount')
+    rows = []
+    for item in activities:
+        values = {name: item.get(name, 0) for name in fields}
+        if _valid_day(item.get('date')) and all(type(v) is int and v >= 0 for v in values.values()):
+            rows.append({'date': item['date'], **values})
+    if not rows:
+        return {'success': False, 'code': 'invalid_activity', 'message': '没有可用的每日统计'}
     payload = {
         "machineId": machine_id,
-        "dailyActivity": activities,
+        "dailyActivity": rows,
     }
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
 
@@ -478,6 +664,8 @@ def main():
                         help='仅显示即将上传的数据，不写缓存、不实际发送')
     parser.add_argument('--cache-file', default=None,
                         help='stats-cache.json 路径 (默认自动查找)')
+    parser.add_argument('--index-file', help='增量索引路径，默认放在项目根目录，指定缓存时放在该缓存旁')
+    parser.add_argument('--rebuild-index', action='store_true', help='忽略索引并重新扫描所有会话')
     args = parser.parse_args()
 
     if not args.secret and not args.dry_run:
@@ -494,7 +682,8 @@ def main():
             sys.exit(1)
         activities = cache.get('dailyActivity', [])
     else:
-        activities = update_stats_cache(cache_path, write=not args.dry_run)
+        activities = update_stats_cache(cache_path, write=not args.dry_run, index_path=args.index_file,
+                                        rebuild=args.rebuild_index)
 
     if not activities:
         print('没有 dailyActivity 数据，无需上传')
@@ -527,7 +716,9 @@ def main():
         return
 
     print(f'\n上传到: {args.server}')
+    started = time.perf_counter()
     result = upload_stats(args.server, args.secret, machine_id, recent)
+    print(f'  网络上传耗时 {time.perf_counter() - started:.2f} 秒')
 
     if result.get('success'):
         new = result.get('new', result.get('count', '?'))

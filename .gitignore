@@ -16,6 +16,8 @@ agent_activity.sqlite3
 agent_activity.sqlite3-shm
 agent_activity.sqlite3-wal
 local.env.bat
+.agent-activity-index.json
+*.sleepy-index
 local.env.sh
 com.sleepy.upload-agent-stats.plist
 upload_agent_stats.sh
