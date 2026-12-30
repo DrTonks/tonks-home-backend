@@ -13,7 +13,7 @@ import time
 
 from aiohttp import web, WSMsgType
 
-from .engine import CHARACTERS, Dialogue, ProviderError, configured
+from .engine import CHARACTERS, Dialogue, ProviderError, configured, cameo_scene
 
 DAY_LIMIT = 5
 NETWORK_LIMIT = 10
@@ -195,7 +195,10 @@ class GuestChat:
         chat = Dialogue(grant.character, guest=True)
         remaining, code = self.budget(grant)
         if remaining > 0:
-            await ws.send_json({'type': 'ready', 'remaining': remaining})
+            ready = {'type': 'ready', 'remaining': remaining}
+            if grant.character == 'priestess':
+                ready['cameo'] = 1
+            await ws.send_json(ready)
         while remaining > 0:
             # aiohttp consumes PING/PONG internally. Only application messages reset this clock.
             async with asyncio.timeout(IDLE_SECONDS):
@@ -207,7 +210,8 @@ class GuestChat:
                 return
             body = json.loads(packet.data)
             text = body.get('text') if isinstance(body, dict) else None
-            if (not isinstance(text, str) or set(body) != {'text'} or not text.strip()
+            scene = cameo_scene(body, grant.character)
+            if (not isinstance(text, str) or (set(body) != {'text'} and not scene) or not text.strip()
                     or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]', text)
                     or len(text.encode('utf-16-le')) > 2 * MAX_INPUT):
                 await ws.send_json({'type': 'end', 'message': '每次可以发 1 至 200 个字。'})
@@ -220,7 +224,7 @@ class GuestChat:
                 break
             remaining -= 1
             try:
-                async with aclosing(chat.reply(text)) as stream:
+                async with aclosing(chat.reply(text, scene=scene)) as stream:
                     async for part in stream:
                         if part['type'] == 'done':
                             part['remaining'] = remaining

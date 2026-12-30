@@ -22,6 +22,18 @@ python -m nichika_call
 - Apache 用 `REMOTE_ADDR` 覆盖专用来源头，后端只接受本机代理。若将来再加一层 CDN，需要在 Apache 正确配置可信代理。开发时回环地址共享网络额度。IPv6 按 /64 计。独立的 `guest_chat` 表只保存日期、当日带密钥摘要和计数，在服务启动及下一次扣额时清除旧数据。管理员凭据轮换会改变对访客及网络的摘要，不改变全站总额。
 - 设置 `NICHIKA_GUEST_CHAT=0` 并重启本服务即可暂停访客入口。客用限额和并发常量在 `guest.py`，管理员用量独立。
 
+### 普瑞赛斯人形彩蛋的可选场景
+
+普瑞赛斯文字聊天的服务端若在 `ready` 中返回 `cameo: 1`，人形界面可在发送正文时附加 `cameo` 对象。普通聊天仍只发送 `text`，旧版服务端也只接收正文。握手、角色票据和计费规则不变。
+
+```json
+{"text":"工作证上的照片是什么时候拍的？","cameo":{"stage":1,"duration":0,"interaction":"badge","music":"quiet","weather":99}}
+```
+
+- `stage` 的 0～3 分别表示第 1、2～4、5～9、10 次及以后相遇。`duration` 的 0～2 分别表示当前可见陪伴时长小于 1 分钟、1 至不足 2 分钟、至少 2 分钟。
+- `interaction` 取 `none/head/face/badge/case/poke/stay/weather/about`，`music` 取 `quiet/singing/listening`，`weather` 取 0～38 或 99。仅接受预定义场景，服务器自行生成对应描述。
+- 只在主动发消息时携带上述状态，不上传城市、曲名、记忆笔记或本地历史。场景不写入用量记录。
+
 ## 选择角色
 
 两个角色共用原有接口。管理员在发起通话或聊天时，通过 `POST /api/nichika/access?mode=phone&character=priestess` 申请一次性票据。文字聊天使用 `mode=chat`。省略 `character` 仍选中日花，显式传入时只接受 `nichika` 和 `priestess`。

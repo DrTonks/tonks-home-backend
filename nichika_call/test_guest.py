@@ -67,8 +67,30 @@ class VisitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grant['limit'], 5)
         self.assertEqual(grant['character'], req.query['character'])
         frames = await self.session(req, grant['ticket'], *([{'text': '今天听什么歌？'}] * count))
-        self.assertEqual(frames[0], {'type': 'ready', 'remaining': grant['remaining']})
+        expected = {'type': 'ready', 'remaining': grant['remaining']}
+        if grant['character'] == 'priestess':
+            expected['cameo'] = 1
+        self.assertEqual(frames[0], expected)
         return frames
+
+    async def test_portrait_scene_is_optional_and_uses_only_known_values(self):
+        req = self.client(character='priestess')
+        scene = dict(stage=2, duration=0, interaction='badge', music='quiet', weather=1)
+        body = {'text': '这张照片？', 'cameo': scene}
+        grant = await self.ticket(req)
+        frames = await self.session(req, grant['ticket'], body, {'text': '谢谢'})
+        self.assertEqual(frames[0]['cameo'], 1)
+        self.assertEqual(frames[-1]['remaining'], 3)
+        self.assertIn('工作证', self.calls[0][0][0]['content'])
+        self.assertIn('晴夜', self.calls[0][0][0]['content'])
+        self.assertNotIn('工作证', self.calls[1][0][0]['content'])
+        self.assertFalse(engine.cameo_scene(body, 'nichika'))
+        for bad in (dict(interaction='custom'), dict(music=[]), dict(stage=True), dict(weather=39),
+                    dict(duration=-1), dict(history=[])):
+            self.assertFalse(engine.cameo_scene(dict(body, cameo=dict(scene, **bad)), 'priestess'))
+        bad = dict(body, cameo=dict(scene, history=[]))
+        await self.session(req, (await self.ticket(req))['ticket'], bad)
+        self.assertEqual(len(self.calls), 2)
 
     async def test_both_characters_share_only_guest_quota_and_keep_no_plaintext(self):
         # A full admin pool cannot block visitors or be charged by them.

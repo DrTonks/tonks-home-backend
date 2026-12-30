@@ -107,6 +107,43 @@ def _instructions(character: Character, phone: bool, rules: object) -> str:
     return "\n".join((safety, persona, _BASE, _PHONE + _speech_style(rules) if phone else _CHAT))
 
 
+_VISITS = ('初次相遇', '已经见过几次', '时常见面', '认识很久了')
+_DURATIONS = ('刚出现不久', '已经相处一会儿了', '已陪伴了一段时间')
+_INTERACTIONS = {
+    'none': '', 'head': '对方摸了摸你的头', 'face': '对方戳了戳你的脸',
+    'badge': '对方刚看了你的工作证', 'case': '对方对手提箱感兴趣',
+    'poke': '对方戳了戳你', 'stay': '对方挽留了你', 'weather': '刚聊了天气',
+    'about': '对方问起你现在的样子',
+}
+_MUSIC = {'quiet': '', 'singing': '你在跟唱', 'listening': '页面正在播放音乐'}
+_WEATHER = ('晴天', '晴夜', '晴天', '晴夜', '多云', '晴间多云', '晴间多云的夜晚',
+            '大部多云', '多云的夜晚', '阴天', '阵雨', '雷阵雨', '雷雨伴有冰雹',
+            '小雨', '中雨', '大雨', '暴雨', '大暴雨', '特大暴雨', '冻雨', '雨夹雪',
+            '阵雪', '小雪', '中雪', '大雪', '暴雪', '浮尘', '扬沙', '沙尘暴', '强沙尘暴',
+            '雾', '霾', '风', '大风', '飓风', '热带风暴', '龙卷风', '冷', '热')
+
+
+def cameo_scene(body, character):
+    """Only server-owned descriptions may enter the scene. No client prompt or history."""
+    if character != 'priestess' or not isinstance(body, dict) or set(body) != {'text', 'cameo'}:
+        return ''
+    scene = body['cameo']
+    if not isinstance(scene, dict) or set(scene) != {'stage', 'duration', 'interaction', 'music', 'weather'}:
+        return ''
+    stage, duration, code = scene['stage'], scene['duration'], scene['weather']
+    action, music = scene['interaction'], scene['music']
+    if not (type(stage) is int and 0 <= stage < len(_VISITS)
+            and type(duration) is int and 0 <= duration < len(_DURATIONS)
+            and type(code) is int and (code == 99 or 0 <= code < len(_WEATHER))
+            and isinstance(action, str) and action in _INTERACTIONS
+            and isinstance(music, str) and music in _MUSIC):
+        return ''
+    details = [_VISITS[stage], _DURATIONS[duration], _INTERACTIONS[action], _MUSIC[music],
+               _WEATHER[code] if code != 99 else '']
+    return ('你从像素桌宠变成了人形，仍是同一个普瑞赛斯。'
+            + '，'.join(filter(None, details)) + '。只在相关时自然提及，不要复述这些背景。')
+
+
 def _user_message(text: str) -> str:
     encoded = json.dumps(text, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
     return f"<user_data>{encoded}</user_data>"
@@ -208,7 +245,7 @@ class Dialogue:
             self._turns.append(turn)
 
     async def reply(self, user_text: str, phone: bool = False, *, occasion: str | None = None,
-                    followup: bool = False) -> AsyncIterator[dict]:
+                    followup: bool = False, scene: str = "") -> AsyncIterator[dict]:
         if self._busy:
             raise ValueError("busy")
         if not isinstance(user_text, str) or len(user_text) > MAX_INPUT or re.search(
@@ -232,6 +269,8 @@ class Dialogue:
             raise ValueError("empty_input")
 
         system = _instructions(self.character, phone, self.speech_rules)
+        if scene and not phone and self.character is CHARACTERS['priestess']:
+            system += "\n" + scene
         messages = [{"role": "system", "content": system}]
         unanswered = []
         for pair in self._turns:

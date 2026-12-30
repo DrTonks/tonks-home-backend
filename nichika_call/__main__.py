@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from . import duplex
 from .guest import GuestChat
 from .balances import get_balances
-from .engine import CHARACTERS, Dialogue, OCCASIONS, configured, ProviderError
+from .engine import CHARACTERS, Dialogue, OCCASIONS, configured, ProviderError, cameo_scene
 
 MAX_CALL = duplex.MAX_CALL
 DAILY_SECONDS = 1200
@@ -189,7 +189,7 @@ def create_app(filename=None):
         if not configured():
             raise duplex.EndCall('还没有配置对话服务')
         dialogue = Dialogue(character)
-        await ws.send_json({'type': 'ready'})
+        await ws.send_json({'type': 'ready', 'cameo': 1} if character == 'priestess' else {'type': 'ready'})
         while True:
             async with asyncio.timeout(900):
                 packet = await ws.receive()
@@ -207,7 +207,7 @@ def create_app(filename=None):
                 continue
             chat_times.append(now)
             try:
-                async with aclosing(dialogue.reply(text)) as stream:
+                async with aclosing(dialogue.reply(text, scene=cameo_scene(body, character))) as stream:
                     async for part in stream:
                         await ws.send_json(part)
             except (ProviderError, ValueError, TimeoutError):

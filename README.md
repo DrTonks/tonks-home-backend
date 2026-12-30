@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | [tonks-home](https://github.com/DrTonks/tonks-home) | 个人主页、状态卡片、音乐与桌宠交互 | [tonks.top](https://tonks.top/) |
 | [tonks-blog](https://github.com/DrTonks/tonks-blog) | 文章、主题、静态构建与博客预览适配器 | [blog.tonks.top](https://blog.tonks.top/) |
-| [tonks-home-backend](https://github.com/DrTonks/tonks-home-backend) | 主页与博客共享的状态、统计、评论等 API | 源码目录常用名 `sleepy` |
+| [tonks-home-backend](https://github.com/DrTonks/tonks-home-backend) | 状态、音乐、社区 API 与独立对话服务 | 源码目录常用名 `sleepy` |
 | [tonks-obsidianEditor](https://github.com/DrTonks/tonks-obsidianEditor) | Obsidian 格式插入、表单与按需博客预览 | 安装到博客 `src/content/.obsidian/plugins/tonks-blog-tools/` |
 
 ```mermaid
@@ -23,42 +23,26 @@ flowchart LR
     H[tonks-home] -->|Vite 构建| P[tonks.top]
     W -->|评论、点赞、统计 API| S[sleepy / tonks-home-backend]
     P -->|状态、音乐、互动 API| S
+    P -->|文字聊天与管理员通话| D[nichika_call]
+    S -.->|同仓库独立部署| D
 ```
 
-博客可单独构建静态页面；动态互动需要后端。Obsidian 插件是可选的本地写作工具，不参与线上服务，也不要求启动 Astro。博客仓库的本地目录沿用 `blogExample`，与 GitHub 上的 `tonks-blog` 是同一个项目。
+博客可单独构建静态页面。动态互动需要后端。Obsidian 插件是可选的本地写作工具，不参与线上服务，也不要求启动 Astro。博客仓库的本地目录沿用 `blogExample`，与 GitHub 上的 `tonks-blog` 是同一个项目。
 
-个人使用的纯 API Flask 后端：接收设备状态上报，并提供状态查询、日历、待办、音乐、博客摘要、GitHub 贡献和 Agent 活动热力图等接口。
+## 服务与数据
 
-本仓库是基于早期 `sleepy` 项目深度改造而来。可作为搭建个人状态页或轻量个人仪表盘后端的参考。
+本项目从早期 `sleepy` 状态服务扩展而来。[主页](https://tonks.top/) 和 [博客](https://blog.tonks.top/) 分别构建，两者共用这里的 API。
 
-## 功能
+| 需要什么 | 运行哪个入口 | 主要职责 |
+| --- | --- | --- |
+| 主页卡片、状态上报 | `python server.py` · 默认 9010 | Flask + Waitress 提供设备状态、天气、日历、待办、GitHub 贡献和 Agent 热力图 |
+| 社区和阅读统计 | 同一主服务 | 站点访问量、文章浏览与点赞、评论、段评、弹幕、投票及友链 RSS 缓存 |
+| 音乐与桌宠问答 | 同一主服务 | 曲库和媒体文件、桌宠问答及[限额搜索](docs/PET_SEARCH.md) |
+| 自由聊天与管理员通话 | `python -m nichika_call` · 本机 9017 | 独立提供日花和普瑞赛斯的访客文字聊天、管理员聊天与视频电话 |
 
-- 在线状态与当前前台应用上报
-- 浏览器访客与移动端在线人数统计
-- GitHub 贡献与技术栈数据
-- 博客 RSS/Atom、项目和时间线摘要
-- 日历事件、待办事项与音乐文件管理
-- 桌宠 AI 与 DeepSeek 网页搜索：除生日外的回答题目按需检索、单回复最多 3 次、持久缓存和每日预算；官方模型列表自动选择 Flash
-- Agent 活动热力图：合并 Claude Code 与 Codex 的消息、会话和工具调用数量
+主服务使用 Python 3.10+。它通过 `Runtime` 管理依赖，个人配置和状态存入 JSON，统计、社区等数据分库存入 SQLite。部分锁与缓存保存在单个进程内，扩容前需单独处理一致性。博客构建后还需同步评论映射和投票清单。
 
-Agent 统计只上传按日聚合的活动量；不会读取、保存或上传 token 用量、会话原文或工具输出。
-
-## 技术栈
-
-- Python 3.10+
-- Flask + Waitress
-- JSON API；不包含内置网页前端
-
-## 架构与运行边界
-
-请求经反向代理进入 Waitress，再由应用工厂装配路由、业务服务与存储。每个应用的依赖由 `Runtime` 持有，社区、状态、媒体和外部服务按领域拆分，入口仍为 `python server.py`。
-
-- **存储分工**：JSON 保存运行时个人数据；SQLite 分别保存统计、社区和推荐等数据，避免高频改写整个 JSON 文件。
-- **前后端契约**：博客发布时同步评论清单；身份联动依赖正确的域名、Cookie 与代理配置。
-- **部署模型**：当前为单进程服务，缓存、锁与部分状态位于进程内，不能直接通过增加实例数获得一致性。
-- **运维入口**：模块职责与持久数据路径见 [代码地图](docs/PROJECT_MAP.md)，备份及回退按 [部署文档](docs/DEPLOYMENT.md) 执行。
-
-本仓库不带网页界面；实际使用场景可在 [个人主页](https://tonks.top/) 和 [博客](https://blog.tonks.top/) 查看。
+Agent 热力图接收按日汇总的 Claude Code 和 Codex 活动量，不包含会话原文、工具输出或 token 用量。线上曲库、私人音频和运行数据库均不随源码分发。制作歌词可参考本地[歌词工作台](tools/lyric_studio/README.md)及其 [Worker 配置](tools/lyric_studio/WORKER.md)。
 
 ## 快速开始
 
@@ -89,13 +73,40 @@ Agent 统计只上传按日聚合的活动量；不会读取、保存或上传 t
 
    服务启动时自动读取与 `server.py` 同目录的 `.env`，已存在的进程环境变量优先级更高。监听地址由 `SLEEPY_HOST`、`SLEEPY_PORT` 控制。生产环境建议由 Apache/Nginx/Caddy 反向代理并启用 HTTPS。单层本机代理保持 `SLEEPY_TRUSTED_PROXY=127.0.0.1` 和 `SLEEPY_TRUSTED_PROXY_COUNT=1`；如增加 CDN 或代理层，必须按实际可信链调整。
 
-完整接口见 [API文档.md](API文档.md)。
+主服务的完整接口见 [API 文档](API文档.md)。
+
+### 按需启用自由聊天
+
+使用 Python 3.11+ 和已安装主服务依赖的环境，按[对话服务说明](nichika_call/README.md)配置模型和语音密钥，在另一个终端运行以下命令。
+
+```powershell
+python -m pip install -r nichika_call/requirements.txt
+python -m nichika_call
+```
+
+将 `/api/nichika/` 的 HTTP 与 WebSocket 请求转给 `127.0.0.1:9017`。主页的公告和固定台词使用预生成音频，静态播放无需运行这项服务。
+
+- 两个角色共享访客文字额度。每浏览器每天 5 条、同一网络 10 条、全站 50 条，按最先用尽的一项限制。请求模型前扣除，北京时间零点重置。管理员通话单独鉴权。
+- 普瑞赛斯以人形出现时，访客主动发送消息才会附带相遇阶段、停留时长档位、最近互动、音乐状态和天气码。该附加信息不含城市、曲名或记忆笔记。旧服务未声明支持时，客户端仅发送正文。
 
 ## 发布到现有云服务器
+
+### 主服务与通知进程
 
 首次在本地执行 `pnpm install`，并按上文安装 Python 依赖。之后运行 `pnpm ship`：先运行单元测试和隔离数据的服务预检，再打包、上传、在云端再次预检、备份被替换的代码、重启 `sleepy-server` 和 `sleepy-notifications`，最后检查 PM2 与 HTTP 健康状态。失败时会恢复这次替换的代码。仅检查本地用 `pnpm ship:check`；只上传并验证、不切换线上服务用 `pnpm ship:dry-run`。
 
 默认读取相邻目录的私有 `serverSSH.txt`（两行分别为 `user@host` 和密码），也可用 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASS` 或 `DEPLOY_KEY_FILE`。普通 `pnpm ship` 保留云端 `.env` 和全部运行数据；需要更新配置时明确执行 `pnpm ship --env-file /path/to/production.env`，它会先备份云端旧 `.env`，再随代码一起切换和验证。`--env-file` 指向准备好的**生产**配置文件，不会自动拿开发配置覆盖线上。详细限制、回退位置和 PM2 环境变量优先级见 [部署文档](docs/DEPLOYMENT.md)。
+
+### 独立对话服务
+
+在发布机上运行 `pnpm install --frozen-lockfile` 和 `python -m pip install paramiko`，并按[对话服务说明](nichika_call/README.md)核对 SSH 主机和部署依赖。只改聊天或通话时，先将相应提交推送到 `origin/main`，核对部署版本后再执行以下命令。两种发布流程互相独立。
+
+```powershell
+pnpm ship --nichika --dry-run
+pnpm ship --nichika
+```
+
+对话服务由 systemd 管理。依赖、备份、健康检查与回退见[对话服务说明](nichika_call/README.md)。
 
 ## 文章浏览量与站点访问量
 
@@ -191,9 +202,8 @@ python upload_agent_stats.py --dry-run
 发布前请执行：
 
 ```powershell
-git init
-git status --ignored
-git add .
+git status --short --ignored
+git diff --cached --stat
 git diff --cached --check
 ```
 
