@@ -29,7 +29,7 @@ def _link(value, allowed_origins):
         return None
 
 
-def render_notification(event, allowed_origins=DEFAULT_ORIGINS):
+def render_notification(event, allowed_origins=DEFAULT_ORIGINS, *, comment_email=None):
     event = dict(event)
     event.setdefault('author', event.get('nickname'))
     source = event.get('site') or event.get('source')
@@ -50,17 +50,20 @@ def render_notification(event, allowed_origins=DEFAULT_ORIGINS):
             rows.append((label, _summary(event[field], limit)))
     if state:
         rows.append(('状态', state))
+    if event.get('author'):
+        rows.append(('访客', _summary(event['author'], 80)))
     if status == 'rejected':
         # Rejected content may contain spam URLs even in author/title/reason fields.
         rows = [(label, re.sub(r'(?:https?://|www\.)\S+', '[链接已省略]', value, flags=re.IGNORECASE)) for label, value in rows]
-        if event.get('author'):
-            rows.append(('访客', re.sub(r'(?:https?://|www\.)\S+', '[链接已省略]', _summary(event['author'], 80), flags=re.IGNORECASE)))
+    if comment_email:
+        rows.append(('评论者邮箱', comment_email))
+    if status == 'rejected':
         rows.append(('内容', '该留言已被拒绝，内容请进入管理页面查看。'))
         if event.get('reason'):
             rows.append(('审核原因', _summary(re.sub(r'(?:https?://|www\.)\S+', '[链接已省略]', str(event['reason']), flags=re.IGNORECASE), 300)))
     else:
-        for field, label, limit in [('author', '访客', 80), ('content', '内容摘要', 400),
-                                    ('reason', '审核原因', 240), ('quote', '对应段落', 160)]:
+        for field, label, limit in [('content', '内容摘要', 400), ('reason', '审核原因', 240),
+                                    ('quote', '对应段落', 160)]:
             if event.get(field):
                 rows.append((label, _summary(event[field], limit)))
     if event.get('kind') == 'friend_application':

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import threading
 import time
 import uuid
@@ -13,6 +14,7 @@ from email.utils import parseaddr
 from pathlib import Path
 
 from sleepy_app.common.environment import load_env_file
+from sleepy_app.community.store import EMAIL_RE
 from sleepy_app.config import Paths
 from .outbox import Outbox, enabled
 from .delivery import DeliveryError, ResendSender
@@ -50,6 +52,27 @@ class Settings:
         return cls(key, sender, to, interval)
 
 
+def _comment_email(queue, event):
+    """Resolve only the submitting visitor when first rendering an admin email."""
+    table = {'comment': 'community_comments', 'article_comment': 'article_comments'}.get(event.get('kind'))
+    if not table or not event.get('entity_id') or not event.get('created_at'):
+        return None
+    try:
+        with queue.connect() as db:
+            row = db.execute(
+                f"SELECT email FROM {table} WHERE id=? AND created_at=? AND is_admin=0 AND status!='deleted'",
+                (event['entity_id'], event['created_at']),
+            ).fetchone()
+    except sqlite3.Error as error:
+        # Optional contact details must not block an otherwise valid notification.
+        logger.warning('notification_contact_unavailable type=%s', type(error).__name__)
+        return None
+    address = row['email'] if row else None
+    if isinstance(address, str) and len(address) <= 254 and EMAIL_RE.fullmatch(address):
+        return address
+    return None
+
+
 def process_one(queue, settings, sender_factory=ResendSender):
     row = queue.claim()
     if row is None:
@@ -58,8 +81,9 @@ def process_one(queue, settings, sender_factory=ResendSender):
         if row['envelope']:
             envelope = json.loads(row['envelope'])
         else:
+            event = json.loads(row['payload'])
             envelope = {'from': settings.sender, 'to': list(settings.recipients),
-                        'rendered': render_notification(json.loads(row['payload']))}
+                        'rendered': render_notification(event, comment_email=_comment_email(queue, event))}
             if not queue.save_envelope(row, envelope):
                 return True  # Lease lost; another worker owns recovery.
         sender = sender_factory(settings.api_key, envelope['from'], envelope['to'])
